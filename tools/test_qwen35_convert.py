@@ -448,6 +448,13 @@ def full_check(a) -> int:
     cache_layers = set(int(x) for x in a.cache_layers.split(",")) if a.cache_layers else set()
     tk = Tokenizer.from_file(str(meta / "tokenizer.json"))
     prompts = [tk.encode(p).ids for p in PROMPTS]
+    if a.long_file:
+        # DKV P1 (#297 long-prompt drift): one long prompt of real text instead of the three short ones, so the
+        # mapping is checked at the positions where the engine drifts (2,048 and beyond).
+        ids = tk.encode(pathlib.Path(a.long_file).read_text(encoding="utf-8")).ids
+        if len(ids) < a.long_tokens:
+            raise SystemExit("--long-file has %d tokens, fewer than --long-tokens %d" % (len(ids), a.long_tokens))
+        prompts = [ids[:a.long_tokens]]
     print("prompts: %s tokens" % [len(p) for p in prompts], flush=True)
 
     t = dict(cfg["text_config"])
@@ -486,6 +493,9 @@ def full_check(a) -> int:
     arms = [("f32", "silu", {}), ("q8", "silu", {}), ("q8-sigmoid", "sigmoid", {}), ("q8-actq8", "silu", {"act_q8": True})]
     if not a.all_arms:
         arms = arms[:3]
+    if a.arms:
+        keep = a.arms.split(",")
+        arms = [x for x in arms if x[0] in keep]
     wkey = lambda name: "f32" if name == "f32" else "q8"  # noqa: E731
     engines = {name: [Engine(dict(Wg[wkey(name)]), geo, gdn_gate=gate, **kw) for _ in prompts]
                for name, gate, kw in arms}
@@ -522,24 +532,29 @@ def full_check(a) -> int:
                 hin = hf_h[i][0].numpy()
                 hout = new_hf[i][0].numpy() if new_hf[i].dim() == 3 else new_hf[i].numpy()
                 # alone: the engine layer fed HF's own input, with fresh state
-                e1 = Engine({**Wg[wkey(name)], **W}, geo, gdn_gate=gate, **kw)
+                e1 = None if a.no_alone else Engine({**Wg[wkey(name)], **W}, geo, gdn_gate=gate, **kw)
                 e2 = engines[name][i]
                 e2.W.update(W)
+                by_pos = [0.0] * ((len(p) + a.bucket - 1) // a.bucket)
                 for tpos in range(len(p)):
-                    out1 = e1.layer(l, np.tile(hin[tpos], (g.hc, 1)), tpos)
-                    d = np.abs(out1[0].astype(np.float64) - hout[tpos])
-                    iso_err = max(iso_err, float(d.max()))
-                    iso_rel = max(iso_rel, float(d.max() / np.abs(hout[tpos]).max()))
+                    if e1 is not None:
+                        out1 = e1.layer(l, np.tile(hin[tpos], (g.hc, 1)), tpos)
+                        d = np.abs(out1[0].astype(np.float64) - hout[tpos])
+                        iso_err = max(iso_err, float(d.max()))
+                        iso_rel = max(iso_rel, float(d.max() / np.abs(hout[tpos]).max()))
                     R[name][i][tpos] = e2.layer(l, R[name][i][tpos], tpos)
                     Rt = R[name][i][tpos]
                     spread = max(spread, float(np.abs(Rt - Rt[0]).max()))
                     d = np.abs(Rt[0].astype(np.float64) - hout[tpos])
                     st_err = max(st_err, float(d.max()))
                     st_rel = max(st_rel, float(d.max() / np.abs(hout[tpos]).max()))
+                    b = tpos // a.bucket
+                    by_pos[b] = max(by_pos[b], float(d.max() / np.abs(hout[tpos]).max()))
                 for n in W:
                     e2.W.pop(n, None)
             row[name] = {"alone_max_abs": iso_err, "alone_rel": iso_rel, "stack_max_abs": st_err,
-                         "stack_rel": st_rel, "stream_spread": spread}
+                         "stack_rel": st_rel, "stream_spread": spread, "stack_rel_by_pos": by_pos,
+                         "bucket": a.bucket}
         hf_h = [h if h.dim() == 3 else h.unsqueeze(0) for h in new_hf]
         row["hf_max_abs"] = float(max(np.abs(h.numpy()).max() for h in hf_h))
         row["seconds"] = round(time.time() - tl, 1)
@@ -551,6 +566,9 @@ def full_check(a) -> int:
     if g.n_layers == len(g.layer_types):
         normed = [(_rms1(h[0].numpy().astype(np.float64), hf_norm, g.eps)) for h in hf_h]
         hf_logits = [n @ emb.T.astype(np.float64) for n in normed]
+        if a.save_hf:   # DKV P1: the local HF oracle for the real engine's per-position curve (torch is CPU-only here)
+            np.save(pathlib.Path(a.save_hf + "-logits.npy"), hf_logits[0].astype(np.float16))
+            np.save(pathlib.Path(a.save_hf + "-tokens.npy"), np.array(prompts[0], dtype=np.int64))
         report["logits"] = {}
         for name, _, _ in arms:
             agree, n_tok, mx, kls = 0, 0, 0.0, []
@@ -566,7 +584,8 @@ def full_check(a) -> int:
                 lq = lq - np.log(np.exp(lq).sum(1, keepdims=True))
                 kls += (np.exp(lp) * (lp - lq)).sum(1).tolist()
             report["logits"][name] = {"top1_agree": agree, "tokens": n_tok, "max_abs": mx,
-                                      "kl_mean": float(np.mean(kls)), "kl_max": float(np.max(kls))}
+                                      "kl_mean": float(np.mean(kls)), "kl_max": float(np.max(kls)),
+                                      "kl_rows": kls}
             print("logits %-10s top-1 %d/%d  max|d| %.3f  KL mean %.2e max %.2e" % (
                 name, agree, n_tok, mx, np.mean(kls), np.max(kls)), flush=True)
     if a.json:
@@ -587,6 +606,12 @@ def main() -> int:
     ap.add_argument("--all-arms", action="store_true", help="also the Q8_0-activation arm")
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--json")
+    ap.add_argument("--long-file", help="DKV P1: one long prompt from this text file instead of the short three")
+    ap.add_argument("--long-tokens", type=int, default=2048, help="--long-file: the prompt's length in tokens")
+    ap.add_argument("--arms", default="", help="comma-separated arms to run (f32, q8, q8-sigmoid, q8-actq8)")
+    ap.add_argument("--no-alone", action="store_true", help="skip the per-layer 'alone' pass (half the time)")
+    ap.add_argument("--bucket", type=int, default=256, help="positions per stack_rel_by_pos bucket")
+    ap.add_argument("--save-hf", help="save HF's logits (fp16) and the token ids of the first prompt to <this>-*.npy")
     a, rest = ap.parse_known_args()
     if a.full:
         if not (a.hf or a.meta):

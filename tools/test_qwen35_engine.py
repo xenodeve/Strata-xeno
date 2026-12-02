@@ -167,10 +167,16 @@ def kl(p_logits: np.ndarray, q_logits: np.ndarray) -> float:
     return float(np.sum(np.exp(lp) * (lp - lq)))
 
 
-def compare(rows: np.ndarray, ref: np.ndarray) -> dict:
+def compare(rows: np.ndarray, ref: np.ndarray, bucket: int = 0) -> dict:
     rel = [float(np.max(np.abs(a - b)) / max(float(np.max(np.abs(b))), 1e-30)) for a, b in zip(rows, ref)]
     top = [int(np.argmax(a) == np.argmax(b)) for a, b in zip(rows, ref)]
     kls = [kl(b, a) for a, b in zip(rows, ref)]
+    by_pos = {}
+    if bucket:   # DKV P1: the same numbers per run of `bucket` rows, so a step at a boundary and growth with length differ
+        for b0 in range(0, len(rel), bucket):
+            sl = slice(b0, b0 + bucket)
+            by_pos[b0] = {"rel_max": max(rel[sl]), "kl_mean": float(np.mean(kls[sl])), "kl_max": max(kls[sl]),
+                          "top1": sum(top[sl]), "rows": len(rel[sl])}
     ent = []   # the reference's own entropy: a comparison on one-hot softmaxes would say nothing
     for b in ref:
         x = b.astype(np.float64) - b.max()
@@ -178,7 +184,7 @@ def compare(rows: np.ndarray, ref: np.ndarray) -> dict:
         ent.append(float(-np.sum(p * np.log(np.maximum(p, 1e-300)))))
     return {"rows": len(rel), "rel_max": max(rel), "rel_mean": float(np.mean(rel)), "top1": sum(top),
             "kl_mean": float(np.mean(kls)), "kl_max": max(kls), "ref_logit_std": float(np.mean(np.std(ref, axis=1))),
-            "ref_entropy_mean": float(np.mean(ent))}
+            "ref_entropy_mean": float(np.mean(ent)), "by_pos": by_pos, "kl_rows": kls}
 
 
 def main() -> int:
@@ -200,9 +206,20 @@ def main() -> int:
     ap.add_argument("--kl-gate", type=float, default=1e-2, help="fail above this max KL(ref || engine) per row")
     ap.add_argument("--json", help="write the numbers here")
     ap.add_argument("--keep", action="store_true", help="keep the model files")
+    ap.add_argument("--phase", choices=("both", "engine", "ref"), default="both",
+                    help="DKV P1: 'engine' runs strata.exe and saves its rows to <work>/engine-<tag>.npz (the only GPU "
+                         "part, so a card lock covers just this); 'ref' computes the references once and compares "
+                         "every saved run with the same tokens; 'both' (default) is the original single pass")
+    ap.add_argument("--tag", default="run", help="--phase engine: the saved run's name")
+    ap.add_argument("--refs", default="silu,silu-act-q8,sigmoid", help="--phase ref: reference arms to compute")
+    ap.add_argument("--bucket", type=int, default=0, help="also report the numbers per this many rows")
     a = ap.parse_args()
     work = pathlib.Path(a.work)
     work.mkdir(parents=True, exist_ok=True)
+    if a.phase == "engine":
+        return engine_phase(a, work)
+    if a.phase == "ref":
+        return ref_phase(a, work)
     cfg = synthetic_config(a.layers, a.ff, a.vocab)
     g, src, gguf, pack = write_model(work, cfg, a.seed)
     tokens = ([int(x) for x in a.tokens.split(",")] if a.tokens else
@@ -249,6 +266,67 @@ def main() -> int:
                 f.unlink()
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
+
+
+def _model_and_tokens(a, work: pathlib.Path):
+    cfg = synthetic_config(a.layers, a.ff, a.vocab)
+    g, src, gguf, pack = write_model(work, cfg, a.seed)
+    tokens = ([int(x) for x in a.tokens.split(",")] if a.tokens else
+              [int(x) for x in np.random.default_rng(a.seed + 1).integers(0, a.vocab, a.prompt_len)])
+    return g, src, gguf, pack, tokens
+
+
+def engine_phase(a, work: pathlib.Path) -> int:
+    """DKV P1: run the engine only and save its rows, so the GPU is held for the engine's seconds, not the reference."""
+    g, src, gguf, pack, tokens = _model_and_tokens(a, work)
+    rows, gen, logpos = run_engine(pathlib.Path(a.exe), gguf, pack, tokens, a.max_new, work, a.extra.split())
+    if rows.shape[0] != len(tokens) + len(gen) - 1:
+        raise SystemExit("the dump has %d rows, expected %d" % (rows.shape[0], len(tokens) + len(gen) - 1))
+    lp = [l for l in logpos.read_text().splitlines() if l.strip()] if logpos.exists() else []
+    np.savez(work / ("engine-%s.npz" % a.tag), rows=rows, tokens=np.array(tokens), gen=np.array(gen),
+             logpos_rows=len(lp), extra=a.extra)
+    (work / "engine.log").replace(work / ("engine-%s.log" % a.tag))
+    print("saved %s: %d rows, %d generated, %d logpos rows" % ("engine-%s.npz" % a.tag, rows.shape[0], len(gen), len(lp)))
+    return 0
+
+
+def ref_phase(a, work: pathlib.Path) -> int:
+    """DKV P1: one reference per prompt, compared with every saved engine run that read the same tokens."""
+    import copy
+    g, src, _, _, tokens = _model_and_tokens(a, work)
+    runs = []
+    for f in sorted(work.glob("engine-*.npz")):
+        z = np.load(f)
+        if list(z["tokens"]) == tokens:
+            runs.append((f.stem[len("engine-"):], z["rows"], [int(x) for x in z["gen"]], str(z["extra"])))
+    if not runs:
+        raise SystemExit("no engine-*.npz in %s read these tokens" % work)
+    converted = C.convert_globals(src, g)
+    for l in range(g.n_layers):
+        converted.update(C.convert_layer(src, g, l))
+    W = {n: t.values() for n, t in converted.items()}
+    arms = {"silu": ("silu", False), "silu-act-q8": ("silu", True), "sigmoid": ("sigmoid", False)}
+    out = {"tokens": len(tokens), "runs": {}}
+    for name in a.refs.split(","):
+        gate, act_q8 = arms[name]
+        e = Engine(W, Geo.of(g), gdn_gate=gate, act_q8=act_q8)
+        t0 = time.time()
+        base = [e.step(t, p)[0] for p, t in enumerate(tokens)]          # the prompt's rows, shared by every run
+        print("reference %s: %d prompt rows in %.0f s" % (name, len(base), time.time() - t0), flush=True)
+        for tag, rows, gen, extra in runs:
+            e2 = copy.deepcopy(e)
+            tail = [e2.step(t, len(tokens) + i)[0] for i, t in enumerate(gen[:-1])]
+            ref = np.array(base + tail)
+            c = compare(rows, ref, a.bucket)
+            out["runs"].setdefault(tag, {"extra": extra, "generated": gen})[name] = c
+            print("%-14s %-12s rows %d  rel max %.3e  top-1 %d/%d  KL mean %.3e max %.3e" % (
+                tag, name, c["rows"], c["rel_max"], c["top1"], c["rows"], c["kl_mean"], c["kl_max"]), flush=True)
+            for b0, v in c["by_pos"].items():
+                print("    rows %5d+  rel max %.3e  KL mean %.3e max %.3e  top-1 %d/%d" % (
+                    b0, v["rel_max"], v["kl_mean"], v["kl_max"], v["top1"], v["rows"]), flush=True)
+    if a.json:
+        pathlib.Path(a.json).write_text(json.dumps(out, indent=1))
+    return 0
 
 
 if __name__ == "__main__":
