@@ -4055,6 +4055,7 @@ int main(int argc, char** argv) {
     // expert off the primary GPU, or move experts between tiers during a run, is refused here, not silently dropped.
     if (o.gpu_only_experts) {
         const char* fs_slots = std::getenv("STRATA_FS_SLOTS");
+        const char* kv_grow_env = std::getenv("STRATA_KV_GROW");   // read as the elastic K/V's own switch reads it
         const char* why = o.dense_model ? "a dense model (it has no routed experts)"
                         : o.spec < 2 ? "a decode without verify windows (it needs --spec 2 or more)"
                         : o.no_pool ? "--no-pool"
@@ -4072,6 +4073,8 @@ int main(int argc, char** argv) {
                         : o.adapt_async != 0 ? "--adapt-async"
                         : o.adapt_swaps > 0 ? "--adapt-swaps above 0 (the adaptive tier moves experts during the run)"
                         : o.vram_elastic ? "--vram-elastic"
+                        : (kv_grow_env != nullptr && kv_grow_env[0] != '\0' ? kv_grow_env[0] != '0' : o.kv_grow)
+                            ? "--kv-grow / STRATA_KV_GROW (it gives expert-cache slots up during the run)"
                         : (o.pcie_frac > 0.0 && o.pcie_frac < 1.0) ? "--pcie-frac below 1"
                         : (fs_slots != nullptr && std::atoi(fs_slots) > 0) ? "STRATA_FS_SLOTS (Foresight swap space)"
                         : strata::core::tail_skip_rank() > 0 ? "STRATA_ROUTE_TAIL_SKIP (a skipped expert is computed nowhere)"
