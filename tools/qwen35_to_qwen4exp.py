@@ -352,6 +352,8 @@ class Tensor:
         """What the engine reads, as float32 in (ne1, ne0) row-major (or (ne0,) for 1-D)."""
         if self.type_name == "Q8_0":
             v = dequantize_q8_0(self.data)
+        elif self.type_name == "NVFP4":   # #347: the blocks only - the engine multiplies its `.scale` into the output
+            v = dequantize_nvfp4(self.data)
         elif self.type_name == "BF16":
             v = (np.frombuffer(self.data, dtype="<u2").astype(np.uint32) << 16).view(np.float32)
         else:
