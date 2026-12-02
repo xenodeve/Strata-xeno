@@ -30,6 +30,7 @@ namespace k = strata::kernels;
 
 namespace {
 int g_fail = 0;
+FILE* g_dump = nullptr;   // STRATA_PARITY_DUMP: the Flash-Next cases' outputs, for an old/new build byte compare
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
 }
@@ -190,6 +191,15 @@ bool run(int fmt) {
         if (std::memcmp(a.data(), b2.data(), (size_t) n_q * NH * D * 4) != 0) {
             if (bad++ < 5) std::fprintf(stderr, "  %s pos %lld n_q %d: streamed attention differs\n", name, (long long) pos, n_q);
         }
+        if (g_dump) {
+            std::fwrite(a.data(), 4, (size_t) n_q * NH * D, g_dump);
+            std::fwrite(b2.data(), 4, (size_t) n_q * NH * D, g_dump);
+            // the single-query launcher of Flash-Next decode (qsa_decode_attn_step): query 0 on the resident pool
+            k::qsa_decode_attn_step(q, ref.attn(ident), ids, steps, cap, s, scratch, out_ref, nullptr);
+            ck(cudaDeviceSynchronize(), "step");
+            ck(cudaMemcpy(a.data(), out_ref, (size_t) NH * D * 4, cudaMemcpyDeviceToHost), "step out");
+            std::fwrite(a.data(), 4, (size_t) NH * D, g_dump);
+        }
         // the map inverts itself
         ck(cudaMemcpy(pt.data(), m.page_table, n_blocks * 4, cudaMemcpyDeviceToHost), "pt");
         ck(cudaMemcpy(sb.data(), m.slot_block, n_slots * 4, cudaMemcpyDeviceToHost), "sb");
@@ -230,6 +240,10 @@ bool run(int fmt) {
         ck(cudaMemcpy(a.data(), out_ref, (size_t) NH * D * 4, cudaMemcpyDeviceToHost), "a");
         ck(cudaMemcpy(b2.data(), out_str, (size_t) NH * D * 4, cudaMemcpyDeviceToHost), "b");
         const bool ok = std::memcmp(a.data(), b2.data(), (size_t) NH * D * 4) == 0;
+        if (g_dump) {
+            std::fwrite(a.data(), 4, (size_t) NH * D, g_dump);
+            std::fwrite(b2.data(), 4, (size_t) NH * D, g_dump);
+        }
         std::printf("  %s ring restore: %s\n", name, ok ? "identical" : "DIFFERS");
         if (!ok) ++bad;
     }
@@ -326,6 +340,7 @@ bool run_dense(int fmt) {
 
 int main() {
     std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
+    if (const char* d = std::getenv("STRATA_PARITY_DUMP")) g_dump = std::fopen(d, "wb");
     const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), d = run(k::kKvHybrid);
     const bool e = run_dense(k::kKvF16), f = run_dense(k::kKvInt8);
     if (!a || !b || !c || !d || !e || !f) ++g_fail;
