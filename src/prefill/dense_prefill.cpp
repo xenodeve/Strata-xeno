@@ -53,6 +53,8 @@ struct DensePrefill::Impl {
     Gemm gm;
     std::vector<void*> allocs;
     // device buffers
+    int32_t* ident = nullptr;   // #346: the identity page table over the host copy (a streamed state's prompt path)
+    bool streamed = false;
     int32_t *tok = nullptr, *steps = nullptr, *pos_q = nullptr, *pos_k = nullptr, *ids = nullptr, *n_dev = nullptr,
             *n_rows = nullptr;
     float *R = nullptr, *x32 = nullptr, *qkv = nullptr, *h = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr,
@@ -149,8 +151,18 @@ bool DensePrefill::init(const core::WeightTable& wt, const core::ModelGeometry& 
     Impl& m = *impl_;
     if (!g.dense || chunk < 1 || chunk > 65535) { err = "dense prefill: a dense geometry and a chunk of 1..65535 rows"; return false; }
     m.wt = &wt; m.g = &g; m.ss = &ss; m.head = head; m.cs = (cudaStream_t) stream; m.T = chunk;
-    for (int64_t j = 0; j < ss.qsa_alloc; ++j)
-        if (ss.qsa_states[ss.qsa_ord0 + j].kv_mode == 1) { err = "dense prefill: KV streaming (--kv-resident) is not supported"; return false; }
+    // #346: a streamed state (--kv-resident) appends to the host copy (and to a slot only where its block is resident)
+    // and attends with the GEMM attention gathered from the host copy through the identity table: the FP16 cache only
+    for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+        const core::QsaState& q = ss.qsa_states[ss.qsa_ord0 + j];
+        if (q.kv_mode != 1) continue;
+        if (q.k_pool == nullptr || q.kv_int8 || q.kv_q4 || q.kv_hybrid || q.kv_rot || q.host.k_pool == nullptr ||
+            [] { const char* e = std::getenv("STRATA_DENSE_ATTN_DECODE"); return e && e[0] == '1'; }()) {
+            err = "dense prefill: KV streaming (--kv-resident) runs with the FP16 cache and the GEMM attention only";
+            return false;
+        }
+        m.streamed = true;
+    }
     if (!strata::kernels::native_norm_rope_usable((int) g.head_dim, 64)) {
         err = "dense prefill: the fused RMS norm + rope kernel is not usable on this card";
         return false;
@@ -194,7 +206,17 @@ bool DensePrefill::init(const core::WeightTable& wt, const core::ModelGeometry& 
     if (ok && head != nullptr && head->loaded())
         ok = m.alloc(m.x32, T * N, err) && m.alloc(m.lg, (size_t) 8 * m.n_vocab, err) &&
              m.alloc(m.xq, strata::kernels::native_q8_1_bytes((int) N, 8), err);
+    if (ok && m.streamed) ok = m.alloc(m.ident, (size_t) ss.qsa_states[ss.qsa_primary()].n_pages, err);
     if (!ok) return false;
+    if (m.streamed) {
+        const int64_t np = ss.qsa_states[ss.qsa_primary()].n_pages;
+        std::vector<int32_t> t((size_t) np);
+        for (int64_t i = 0; i < np; ++i) t[(size_t) i] = (int32_t) i;
+        if (cudaMemcpy(m.ident, t.data(), t.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "dense prefill: the identity page table could not be set";
+            return false;
+        }
+    }
     {   // constants: the identity selection rows (dense attention reads cells 0..pos), and the counts 0..15
         std::vector<int32_t> ids((size_t) (m.qb * m.cap));
         for (int64_t q = 0; q < m.qb; ++q)
@@ -348,6 +370,9 @@ bool DensePrefill::run(const int32_t* tokens, int64_t n, int64_t pos0, float* lo
                 } else {   // FP16: the rows in one launch (kv_append_step's stores)
                     dense::kv_append_f16_rows(st.k_pool, st.v_pool, st.page_table, m.steps, kStepCount, m.Kc, m.Vc, n,
                                               (int) NKV, (int) HD, (int) m.s.page_size, cs);
+                    if (st.kv_mode == 1)   // #346: the authoritative copy (the slot store above skips a block not resident)
+                        dense::kv_append_f16_rows(st.host.k_pool, st.host.v_pool, m.ident, m.steps, kStepCount, m.Kc, m.Vc,
+                                                  n, (int) NKV, (int) HD, (int) m.s.page_size, cs);
                 }
                 m.mark(kAttn);
                 // an FP16 cache: the attention as GEMMs - every query of the chunk over cells [0, pos0 + n), the
@@ -362,8 +387,10 @@ bool DensePrefill::run(const int32_t* tokens, int64_t n, int64_t pos0, float* lo
                     if (!m.grow(m.kg, m.kg_n, NKV * nkp * HD, err) || !m.grow(m.vt, m.vt_n, NKV * nkp * HD, err) ||
                         !m.grow(m.sb, m.sb_n, qs * nkp, err) || !m.grow(m.pb, m.pb_n, qs * nkp, err))
                         return false;
-                    dense::gather_kv_f16(st.k_pool, st.v_pool, st.page_table, nkp, nv, (int) NKV, (int) HD,
-                                         (int) m.s.page_size, m.kg, m.vt, cs);
+                    const bool hs = st.kv_mode == 1;   // #346: streamed - every cell from the host copy
+                    dense::gather_kv_f16(hs ? st.host.k_pool : st.k_pool, hs ? st.host.v_pool : st.v_pool,
+                                         hs ? m.ident : st.page_table, nkp, nv, (int) NKV, (int) HD, (int) m.s.page_size,
+                                         m.kg, m.vt, cs);
                     dense::q_heads_f16(m.qcur, n, (int) NH, (int) HD, 1.0f / std::sqrt((float) HD), m.q16, cs);
                     for (int64_t hh = 0; hh < NH; ++hh) {
                         const int64_t kvh = hh / grp;

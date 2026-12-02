@@ -329,6 +329,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream);
+/// #346: the attention of a streamed (kv_mode 1) dense layer, whose identity selection names more blocks than the
+/// slots hold: kv_stream_dense_attn's segments, bitwise the resident qsa_decode_attn_batch. Capturable.
+void qsa_dense_streamed_attn(const QsaState& st, const ModelGeometry& g, const float* q, const int32_t* ids,
+                             const int32_t* steps, int64_t n_q, int64_t cap, float* scratch, float* attn, void* stream);
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
