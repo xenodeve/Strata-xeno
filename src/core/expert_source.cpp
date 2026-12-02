@@ -3575,6 +3575,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
+    if (d.gpu_only && (d.plan == nullptr || n > d.plan->cap)) {   // #348: without a GPU plan every miss is CPU work
+        d.failed = true;
+        d.fail = "--gpu-only-experts: the verify window has no GPU plan for its entries";
+        d.fail_layer = d.layers;
+        return;
+    }
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
         int nd = 0, nmiss = 0;
@@ -3624,12 +3630,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 ++d.tail_experts;
             }
         }
-        const bool pcie_ok = d.pcie_num > 0 && d.src->pcie_layer(d.layers);
-        const int m = pcie_ok ? (nmiss * d.pcie_num) >> 8 : 0;
+        // #348 --gpu-only-experts: every miss is in the PCIe share, whatever pcie_num says
+        const bool pcie_ok = (d.pcie_num > 0 || d.gpu_only) && d.src->pcie_layer(d.layers);
+        const int m = pcie_ok ? (d.gpu_only ? nmiss : (nmiss * d.pcie_num) >> 8) : 0;
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
-        const uint8_t* dma_src[64];
-        int64_t pcie_i0[64];
+        // a window's worst case (#348: up to cap = 80 distinct misses); the default path's staging cap stays the bound
+        const uint8_t* dma_src[kMaxWindowEntries];
+        int64_t pcie_i0[kMaxWindowEntries];
         for (int q = 0; q < nd; ++q) {
             const int64_t i0 = distinct[q];
             const int32_t e = ids[i0];
@@ -3654,8 +3662,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;                        // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
-                    if (miss_rank >= nmiss - m && fetches < P.staging_cap && fetches < 64) {
+                    if (miss_rank >= nmiss - m && fetches < P.staging_cap && fetches < kMaxWindowEntries) {
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
+                        // #348: the kernel / direct modes read the blob through its device alias (ptr2 below)
+                        if (src != nullptr && d.gpu_only && P.pcie_mode != 0 && d.src->device_alias(d.layers, e) == nullptr)
+                            src = nullptr;
                         if (src != nullptr) {
                             kd = 1;
                             dma_src[fetches] = src;
@@ -3665,6 +3676,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     }
                     ++miss_rank;
                 }
+            }
+            if (d.gpu_only && kd < 0 && e >= 0 && e < d.n_expert) {   // #348: never the CPU; fail before the plan is published (the verifier then
+                                          // publishes an empty one, and the driver reports `fail`)
+                d.failed = true;
+                d.fail = fetches >= P.staging_cap
+                             ? "--gpu-only-experts: the window's misses outnumber the staging slots"
+                             : "--gpu-only-experts: a missed expert's blob is not in pinned, GPU-readable host memory";
+                d.fail_layer = d.layers;
+                d.fail_expert = e;
+                return;
             }
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) kind[i] = kd;

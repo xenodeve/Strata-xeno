@@ -481,6 +481,10 @@ struct ExpertDispatch {
     std::string secondary_fail; ///< owns dynamic device-1 error text while `fail` points to it
     std::string nvme_fail;      ///< #62: the NVMe reader's error text while `fail` points to it
     int pcie_num = 0;
+    /// #348 --gpu-only-experts (a test mode for the parity gates; off by default): every miss of a verify window is a
+    /// PCIe-share group (kind 1, whatever `pcie_num` says), never CPU work; a miss that cannot be staged (no plan, a
+    /// blob that is not pinned, staging smaller than the misses) fails the dispatch instead of going to the CPU pool.
+    bool gpu_only = false;
     int64_t pcie_experts = 0;      ///< distinct experts the GPU read over PCIe in verify windows
     /// #588: routed (token, expert) entries the GPU computed from outside its cache in verify windows: read over PCIe
     /// (--pcie-frac, kind 1) or on another GPU (kind 2).  In neither cache_hits nor cache_refused.
