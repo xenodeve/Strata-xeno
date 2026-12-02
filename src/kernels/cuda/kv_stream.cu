@@ -2,10 +2,12 @@
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 
@@ -87,7 +89,8 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
 }
 
 __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
-                                                     const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
+                                                     const int32_t* __restrict__ steps, int n_q, int cap, int page_size,
+                                                     int i0 = 0, int i1 = INT_MAX) {
     __shared__ int s_nmiss, s_lookups, s_cut;
     __shared__ int warp_sums[32];
     const int epoch = m.ctl[0] + 1;
@@ -98,9 +101,10 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
     for (int q = 0; q < n_q; ++q) {
         const int width = steps[q * kStepCount + kStepWidth];
         const int32_t* qi = ids + (long long) q * cap;
-        for (int i = threadIdx.x; i < width; i += RT) {
+        const int end = min(width, i1);   // #346: a segment [i0, i1) of the selection (default: all of it)
+        for (int i = i0 + threadIdx.x; i < end; i += RT) {
             const int b = qi[i] / page_size;
-            if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
+            if (i > i0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
             ++lookups;
             const int sl = m.page_table[b];
             if (sl >= 0) {
@@ -231,6 +235,34 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     check("resolve");
     copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
     check("copy");
+}
+
+void kv_stream_dense_attn(const float* q, const QsaAttnPools& slots, const KvStreamMap& m, const KvHostPools& host,
+                          int fmt, const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
+                          float* scratch, float* attn, void* stream) {
+    if (n_q <= 0) return;
+    if (m.n_slots < RT) {   // the clock sweep's guard, as kv_stream_resolve
+        std::fprintf(stderr, "kv_stream: %lld slots is fewer than the resolve block (%d)\n", (long long) m.n_slots, RT);
+        std::exit(1);
+    }
+    // a segment's cells fill at most every slot: chunk-aligned, so its partials land where the batch call's would
+    const int64_t C = qsa_decode_attn_chunk_cells(), n_chunks = (cap + C - 1) / C;
+    const int64_t seg = (m.n_slots * s.page_size) / C;
+    if (seg < 1 || cap > INT_MAX) {
+        std::fprintf(stderr, "kv_stream_dense_attn: %lld slots hold no whole chunk\n", (long long) m.n_slots);
+        std::exit(1);
+    }
+    const Runs r = runs_of(slots, host, fmt, s);
+    for (int64_t c0 = 0; c0 < n_chunks; c0 += seg) {   // a fixed segment count (from cap): capturable
+        const int64_t n_here = std::min<int64_t>(seg, n_chunks - c0);
+        resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size,
+                                                            (int) (c0 * C), (int) ((c0 + n_here) * C));
+        check("resolve (segment)");
+        copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, r);
+        check("copy (segment)");
+        qsa_decode_attn_chunks(q, slots, ids, steps, cap, s, scratch, n_q, c0, n_here, stream);
+    }
+    qsa_decode_attn_merge(scratch, cap, s, attn, n_q, stream);
 }
 
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {

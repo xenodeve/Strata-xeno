@@ -2686,6 +2686,24 @@ int run_dense(const Options& o, const strata::core::ModelGeometry& g, const stra
     std::printf("%-24s %lld tokens in %.1f ms (%.2f tok/s)\n", "decode", (long long) decoded, ms_decode,
                 ms_decode > 0 && decoded > 0 ? 1000.0 * (double) decoded / ms_decode : 0.0);
     if (dump != nullptr) std::printf("%-24s %s (%lld rows)\n", "logits dumped", o.dump_logits.c_str(), (long long) rows_written);
+    {   // #346: the streamed attention layers' counters (the gate reads misses > 0 and overflow 0 here)
+        uint64_t misses = 0, lookups = 0, calls = 0;
+        int streamed = 0;
+        bool overflow = false;
+        for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+            const strata::core::QsaState& q = ss.qsa_states[ss.qsa_ord0 + j];
+            if (q.kv_mode != 1) continue;
+            const strata::kernels::KvStreamCounters c = strata::kernels::kv_stream_counters(q.map);
+            misses += c.misses; lookups += c.lookups; calls += c.calls; overflow = overflow || c.overflow;
+            ++streamed;
+        }
+        if (streamed > 0)
+            std::printf("%-24s %d layers, %lld slots each, %llu resolve calls, %llu block lookups, %llu misses, overflow %d\n",
+                        "kv streaming", streamed, (long long) ss.qsa_states[ss.qsa_primary()].map.n_slots,
+                        (unsigned long long) calls, (unsigned long long) lookups, (unsigned long long) misses,
+                        (int) overflow);
+        else std::printf("%-24s off (every layer resident)\n", "kv streaming");
+    }
     std::fflush(stdout);
     cudaFree(sbuf);
     return 0;

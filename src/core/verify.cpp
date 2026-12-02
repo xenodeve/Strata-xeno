@@ -1370,6 +1370,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (batch_rec_) {   // each row selects and attends over its own slot's K/V
                     for (int t = tb; t < te; ++t) {
                         const QsaState& sx = slot_ss(t).qsa_states[qi];
+                        if (dense && sx.kv_mode == 1) {   // #346: one plain resolve cannot hold a dense layer's blocks
+                            std::fprintf(stderr, "strata verify: batch slots with a streamed dense layer are not supported\n");
+                            std::exit(1);
+                        }
                         if (!dense) {   // (dense: sel_'s rows are the identity)
                         qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + t * IQ * ID, step_ + t * kStepCount, 1,
                                          max_blocks_, s, scores_ + (size_t) t * max_blocks_, cs);
@@ -1390,6 +1394,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                sel_ + (size_t) tb * cap_, cs);
                 }
                 stamp(l, 11, grp);
+                if (dense && st.kv_mode == 1) {
+                    // #346: a streamed dense layer names every block, more than the slots hold - resolved and attended
+                    // in segments (kv_stream_dense_attn), bitwise the resident attention
+                    stamp(l, 12, grp);
+                    if (qbr) join(0);
+                    qsa_dense_streamed_attn(st, *g_, qcur_ + tb * NH * HD, sel_ + (size_t) tb * cap_,
+                                            step_ + tb * kStepCount, n, cap_, attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                            attn_ + tb * NH * HD, cs);
+                } else {
                 // KV streaming: the n selections' blocks resident (device-side, inside the graph)
                 qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);
                 stamp(l, 12, grp);
@@ -1397,6 +1410,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const QsaAttnPools pools = qsa_attn_pools(st);
                 qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
                                       s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                }
                 }
                 stamp(l, 13, grp);
                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H

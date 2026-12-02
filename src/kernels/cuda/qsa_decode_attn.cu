@@ -121,7 +121,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
                                                              const int32_t* __restrict__ step, int n_kv_heads,
                                                              int page_size, float scale, float* __restrict__ part_acc,
                                                              float* __restrict__ part_m, float* __restrict__ part_l,
-                                                             int n_chunks, int cap = 0, long long scratch_stride = 0) {
+                                                             int n_chunks, int cap = 0, long long scratch_stride = 0,
+                                                             int chunk0 = 0) {
     constexpr int GQ = GQ_;   // #297: query heads per KV head (12 Flash-Next, 4 qwen35dense)
     // batched form: query blockIdx.z, with its own q row, selection, step and scratch
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * GQ) * HD;
@@ -134,7 +135,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     __shared__ float sp[GQ][CHUNK];                // scores, then probabilities
     __shared__ long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
     const int n_ids = __ldg(step + kStepWidth);
-    const int chunk = blockIdx.x, kvh = blockIdx.y;
+    const int chunk = blockIdx.x + chunk0, kvh = blockIdx.y;   // #346: chunk0 > 0 only in a segment of a streamed dense layer
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int c0 = chunk * CHUNK;
     const int n_here = min(CHUNK, n_ids - c0);
@@ -640,19 +641,9 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
     if (g4) {   // the warp-scoring kernel with a group of 4; the S25 lane-cell, gfx906 and pre-sm_75 forms are 12-only
-#define STRATA_ATTN_G4(M) attn_chunk_kernel<M, false, false, false, kG4><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
-        if (kv_mode == 3) STRATA_ATTN_G4(3);
-        else if (kv_mode == 2) STRATA_ATTN_G4(2);
-        else if (kv_mode == 1) STRATA_ATTN_G4(1);
-        else STRATA_ATTN_G4(0);
-#undef STRATA_ATTN_G4
-        attn_merge_kernel<kG4><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks,
-                                                                                       attn, stride);
-        const cudaError_t e = cudaGetLastError();
-        if (e != cudaSuccess) {
-            std::fprintf(stderr, "qsa_decode_attn_batch (GQA 4): %s\n", cudaGetErrorString(e));
-            std::exit(1);
-        }
+        // #346: every chunk, then the merge - the two halves a streamed dense layer runs in segments
+        qsa_decode_attn_chunks(q, pools, ids, steps, cap, s, scratch, n_q, 0, n_chunks, stream);
+        qsa_decode_attn_merge(scratch, cap, s, attn, n_q, stream);
         return;
     }
     // S25: STRATA_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions)
@@ -772,6 +763,59 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "qsa_decode_attn: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+int64_t qsa_decode_attn_chunk_cells() { return CHUNK; }
+
+void qsa_decode_attn_chunks(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* scratch, int64_t n_q, int64_t chunk0, int64_t n_here,
+                            void* stream) {
+    if (n_q <= 0 || n_here <= 0) return;
+    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
+    if (s.head_dim != HD || s.n_head != (int64_t) kG4 * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
+        !pools.page_table || n_q > 65535 || chunk0 < 0 || chunk0 + n_here > n_chunks) {
+        std::fprintf(stderr, "qsa_decode_attn_chunks: a GQA-4 geometry and chunks inside the selection only\n");
+        std::exit(1);
+    }
+    const int kv_mode = pools.k_q4 != nullptr ? 2 : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3
+                        : (pools.k_q != nullptr ? 1 : 0));
+    const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+    float* part_acc = scratch;
+    float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
+    float* part_l = part_m + (size_t) n_chunks * s.n_head;
+    const float scale = 1.0f / sqrtf((float) HD);
+    const dim3 grid((unsigned) n_here, (unsigned) s.n_head_kv, (unsigned) n_q);
+    cudaStream_t st = (cudaStream_t) stream;
+#define STRATA_ATTN_G4R(M) attn_chunk_kernel<M, false, false, false, kG4><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride, (int) chunk0)
+    if (kv_mode == 3) STRATA_ATTN_G4R(3);
+    else if (kv_mode == 2) STRATA_ATTN_G4R(2);
+    else if (kv_mode == 1) STRATA_ATTN_G4R(1);
+    else STRATA_ATTN_G4R(0);
+#undef STRATA_ATTN_G4R
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_decode_attn_chunks: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void qsa_decode_attn_merge(const float* scratch, int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
+    if (n_q <= 0) return;
+    if (s.head_dim != HD || s.n_head != (int64_t) kG4 * s.n_head_kv || cap <= 0 || !scratch) {
+        std::fprintf(stderr, "qsa_decode_attn_merge: a GQA-4 geometry only\n");
+        std::exit(1);
+    }
+    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
+    const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+    const float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
+    const float* part_l = part_m + (size_t) n_chunks * s.n_head;
+    attn_merge_kernel<kG4><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, (cudaStream_t) stream>>>(
+        scratch, part_m, part_l, n_chunks, attn, stride);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_decode_attn_merge: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
 }
