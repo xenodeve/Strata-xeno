@@ -681,6 +681,10 @@ struct Options {
     bool pcie_frac_auto = false;     ///< CUDA single-GPU serve, no --pcie-frac: the share is refined in the first decode windows (PcieAuto)
     double pcie_probe_gbps = 0.0;    ///< the start-up probe's reading (for PcieAuto)
     std::string pcie_mode = "auto";   ///< auto | dma | kernel | direct
+    /// #348 --gpu-only-experts (a test mode for the Flash-Next parity gates; off): every routed expert of a verify
+    /// window runs on the primary GPU - a miss is copied from pinned host memory into staging (the PCIe share, all of
+    /// the misses) - and nothing on the CPU pool, so a decode repeats itself run to run.  Not a serving mode: slow.
+    bool gpu_only_experts = false;
     /// Plan v0.3 P6: every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into
     /// the VRAM tier in place of the least-routed resident ones (decayed counts).  0 = static residency.
     /// -1 (unset) resolves by mode after parsing: 96 every 4 rounds on one GPU; paired 8 every round with
@@ -1023,6 +1027,9 @@ void usage() {
                  "  --expert-cache-remote-placement stripe|layer  distribute expert ranks or whole\n"
                  "                       layers across CUDA1..3 (default: stripe)\n"
                  "  --cache-cpu-only     Diagnostic: prefill normally, then route verify experts to CPU.\n"
+                 "  --gpu-only-experts   #348 test mode (parity gates, slow): every routed expert of a verify window\n"
+                 "                       runs on the primary GPU, a miss copied from pinned RAM into staging; none on\n"
+                 "                       the CPU pool.  Fixed placement: no adaptive swaps, one GPU, spec >= 2.\n"
                  "  --secondary-expert-mib N  Phase 3 expert tier on RTX 4070 SUPER (any native pack, #11);\n"
                  "  --secondary-free-floor-mib N  Experimental free floor on 4070; default 2560.\n"
                  "  --secondary-breach end|warn  free VRAM on the 4070 below the floor: end the engine (default, #203) or\n"
@@ -1189,6 +1196,27 @@ void trace_commit(Drive& d, int n_positions, int n_accepted, int phase) {
     if (d.routing == nullptr) return;
     strata::core::routing_trace::write_commit(d.routing, d.trace_windows++, (int32_t) n_positions, (int32_t) n_accepted,
                                               (int32_t) phase);
+}
+
+/// #348 --gpu-only-experts: every expert the VRAM tier does not hold must reach the GPU from pinned host memory (in
+/// the copy-kernel / direct PCIe modes through its device alias, too).  Empty when they all can; else the first that
+/// cannot, said for the boot refusal.
+std::string gpu_only_unreachable(const strata::core::ExpertSource& src, const std::vector<int32_t>& host_res,
+                                 int64_t n_layers, int64_t n_expert, int pcie_mode) {
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    for (int64_t l = 0; l < n_layers; ++l) {
+        if (!src.pcie_layer(l)) return "layer " + std::to_string(l) + " has no GPU-readable host copy";
+        if (pcie_mode == 2 && lay.blob_bytes(l) % 16 != 0)
+            return "layer " + std::to_string(l) + "'s expert size is not a multiple of 16 B (the copy kernel)";
+        for (int64_t e = 0; e < n_expert; ++e) {
+            const size_t i = (size_t) (l * n_expert + e);
+            if (i < host_res.size() && host_res[i] >= 0) continue;   // in the VRAM tier: never copied
+            if (!src.pinned(l, e) || (pcie_mode != 0 && src.device_alias(l, e) == nullptr))
+                return "expert " + std::to_string(e) + " of layer " + std::to_string(l) +
+                       " is not in pinned, GPU-readable host memory (no CPU fallback in this mode)";
+        }
+    }
+    return {};
 }
 
 void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,
@@ -3054,6 +3082,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") o.mtp = next("--mtp");
         else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
+        else if (a == "--gpu-only-experts") o.gpu_only_experts = true;   // #348
         else if (a == "--adapt-every") o.adapt_every = std::atoi(next("--adapt-every"));
         else if (a == "--adapt-decay") o.adapt_decay = (float) std::atof(next("--adapt-decay"));
         else if (a == "--adapt-min-gain") o.adapt_min_gain = (float) std::atof(next("--adapt-min-gain"));
@@ -4021,6 +4050,44 @@ int main(int argc, char** argv) {
     // at 3.24 tok/s with it and 61.92 tok/s with --pcie-frac 0, prefill unchanged (292.9 vs 294.7 tok/s;
     // strata-claude-servepcie, #27). So the default is 0; --pcie-frac still turns the path on.
     if (o.pcie_frac < 0.0) o.pcie_frac = 0.0;
+    // #348 --gpu-only-experts: the verify window's PCIe share takes every miss (the dispatch ignores pcie_num then, so
+    // a request's pcie_frac cannot move one to the CPU) and placement stays fixed for the run.  What would compute an
+    // expert off the primary GPU, or move experts between tiers during a run, is refused here, not silently dropped.
+    if (o.gpu_only_experts) {
+        const char* fs_slots = std::getenv("STRATA_FS_SLOTS");
+        const char* why = o.dense_model ? "a dense model (it has no routed experts)"
+                        : o.spec < 2 ? "a decode without verify windows (it needs --spec 2 or more)"
+                        : o.no_pool ? "--no-pool"
+                        : o.cache_cpu_only ? "--cache-cpu-only"
+                        : o.mmap_experts ? "--mmap-experts (the experts are not in pinned memory)"
+                        : o.ram_cache_gib > 0.0 ? "--ram-cache-gib (the NVMe tier's experts are not in pinned memory)"
+                        : o.exclusive_mode == 1 ? "--exclusive-primary-experts (the GPU's experts have no host copy)"
+                        : o.secondary_expert_mib > 0 ? "--secondary-expert-mib (the 4070 tier)"
+                        : o.peer_device >= 0 ? "--peer-device"
+                        : (o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0)
+                            ? "--expert-cache-remote / --expert-cache-device1..3"
+                        : (!o.layer_split.empty() || !o.split_device.empty()) ? "a layer split"
+                        : o.batch != 0 ? "--batch"
+                        : o.pipeline_windows > 0 ? "--pipeline-windows"
+                        : o.adapt_async != 0 ? "--adapt-async"
+                        : o.adapt_swaps > 0 ? "--adapt-swaps above 0 (the adaptive tier moves experts during the run)"
+                        : o.vram_elastic ? "--vram-elastic"
+                        : (o.pcie_frac > 0.0 && o.pcie_frac < 1.0) ? "--pcie-frac below 1"
+                        : (fs_slots != nullptr && std::atoi(fs_slots) > 0) ? "STRATA_FS_SLOTS (Foresight swap space)"
+                        : strata::core::tail_skip_rank() > 0 ? "STRATA_ROUTE_TAIL_SKIP (a skipped expert is computed nowhere)"
+                        : nullptr;
+        if (why != nullptr) {
+            std::fprintf(stderr, "strata generate: --gpu-only-experts is refused with %s\n", why);
+            return 2;
+        }
+        o.pcie_frac = 1.0;          // the captured window keeps the PCIe share's wait and launch (set_pcie_share)
+        o.pcie_frac_auto = false;
+        o.adapt_swaps = 0;          // the adaptive tier is off: the profile's placement holds for the whole run
+        o.exclusive_mode = 0;       // never the automatic exclusive primary: its experts would have no host copy
+        std::fprintf(stderr, "strata generate: --gpu-only-experts: on - every routed expert of a verify window on the "
+                             "primary GPU (misses copied from pinned RAM into staging), none on the CPU pool; "
+                             "adaptive swaps off (#348)\n");
+    }
     const auto pack_formats = strata::core::placement_formats(native_pack, strata::kernels::cpu::expert_layout().fmt,
                                                               strata::kernels::iq_supported);
     // #11: the 4070 tier computes any native format the kernels know (SecondaryRunner quantizes the activations as
@@ -6282,8 +6349,15 @@ int main(int argc, char** argv) {
         if (stages.empty())
             for (const auto& d : slot_mtp)
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
-        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
+        // #348 --gpu-only-experts: the verifier's staging grows from 16 slots to a window's worst case (80 at 8 tokens
+        // of top-10); 0 when off
+        const int64_t gpu_only_staging =
+            o.gpu_only_experts ? (strata::core::Verifier::staging_blobs(true, strata::kernels::kVerifyMaxT, 10) -
+                                  strata::core::Verifier::staging_blobs(false, strata::kernels::kVerifyMaxT, 10)) * blob
+                               : 0;
+        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first +
+                                gpu_only_staging;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
@@ -9664,6 +9738,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr,"strata IGC learned: hook configuration failed\n");return 2;
         }
 #endif
+        ver.set_gpu_only(o.gpu_only_experts);   // #348: before init, which carves staging
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr,
                       batch_mtp ? strata::kernels::kVerifyMaxT : std::max(o.spec, o.batch), err) ||
             (use_mtp && !mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -10338,6 +10413,15 @@ int main(int argc, char** argv) {
         } fs_detach{&lookahead};
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
         ver.set_pcie_share(drive.d.pcie_num > 0);
+        if (o.gpu_only_experts) {   // #348: a miss the GPU cannot copy is a boot refusal, not a CPU fallback
+            const std::string bad = gpu_only_unreachable(*drive.d.src, host_res, g.n_layers, g.n_expert,
+                                                         ver.plan_sink()->pcie_mode);
+            if (!bad.empty()) {
+                std::fprintf(stderr, "strata serve: --gpu-only-experts: %s\n", bad.c_str());
+                return 2;
+            }
+            drive.d.gpu_only = true;
+        }
         const bool all_experts_resident = !host_res.empty() &&
             std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
         // STRATA_ROUTE_TAIL_SKIP=R: a missed expert that every token of a verify window routes at rank R or lower is neither
@@ -15105,6 +15189,10 @@ int main(int argc, char** argv) {
                                      "%.2f GiB\n", (long long) sum, (long long) te[0], (long long) te[1],
                              (long long) te[2], (long long) te[3], drive.cpu_ms - cpu_ms0,
                              (long long) (arena_src.nvme_loads() - nvme0), private_commit_bytes() / 1073741824.0);
+                if (drive.d.gpu_only)   // #348: the parity gate reads this line; CPU-computed must be 0
+                    std::fprintf(stderr, "strata serve: gpu-only experts: on: this request's routed decode entries VRAM "
+                                         "%lld, GPU-fetched %lld, CPU-computed %lld\n",
+                                 (long long) te[0], (long long) te[2], (long long) te[3]);
                 std::fprintf(stderr, "strata serve: adaptive swaps since start: 5060 %lld, 4070 %lld\n",
                              (long long) paired_swaps, (long long) sec_swaps);   // xeno #229
                 if (dec_windows > 0) {   // #11 acceptance 7: per verify window and per emitted token
@@ -15712,6 +15800,7 @@ int main(int argc, char** argv) {
         vh.blob = thits.blob;
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
         vh.n_slots = xcache.slots();
+        ver.set_gpu_only(o.gpu_only_experts);   // #348: before init, which carves staging
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -15735,6 +15824,15 @@ int main(int argc, char** argv) {
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
         if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
         ver.set_pcie_share(drive.d.pcie_num > 0);
+        if (o.gpu_only_experts) {   // #348: a miss the GPU cannot copy is a boot refusal, not a CPU fallback
+            const std::string bad = gpu_only_unreachable(*drive.d.src, host_res, g.n_layers, g.n_expert,
+                                                         ver.plan_sink()->pcie_mode);
+            if (!bad.empty()) {
+                std::fprintf(stderr, "strata generate: --gpu-only-experts: %s\n", bad.c_str());
+                return 2;
+            }
+            drive.d.gpu_only = true;
+        }
         const int64_t pcie0 = drive.d.pcie_experts;
         // CS-T: the file tier since the decode began (the prompt path's copies are before this)
         const int64_t files0 = src.file_reads(), ram0 = src.ram_reads();
@@ -16513,6 +16611,12 @@ int main(int argc, char** argv) {
             std::printf("%-24s primary %.1f%%  secondary %.1f%%  pcie %.1f%%  cpu %.1f%% of %lld routed entries\n",
                         "tier hits", 100.0 * te[0] / all, 100.0 * te[1] / all, 100.0 * te[2] / all,
                         100.0 * te[3] / all, (long long) sum);
+        }
+        if (drive.d.gpu_only) {   // #348: the parity gate reads this line; CPU-computed must be 0
+            const int64_t* te = drive.d.tier_entries;
+            std::printf("%-24s on: routed entries VRAM %lld, GPU-fetched %lld (%lld distinct experts copied), "
+                        "CPU-computed %lld\n", "gpu-only experts", (long long) te[0], (long long) te[2],
+                        (long long) (drive.d.pcie_experts - pcie0), (long long) te[3]);
         }
         if (rounds > 0)
             std::printf("%-24s gate/up %.3f  quantize %.3f  down %.3f ms/round; %.1f GB/s over the rows phases; "
