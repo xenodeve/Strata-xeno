@@ -235,12 +235,100 @@ bool run(int fmt) {
     }
     return bad == 0;
 }
+// #346: a qwen35dense layer (GQA 4, 16 / 4 heads) reads every cell, so one call names every block; with fewer slots
+// than blocks `kv_stream_dense_attn` must attend in segments. Bitwise against the resident pool, misses > 0, no
+// overflow, and the plain resolve of the same call would overflow (the test can fail).
+bool run_dense(int fmt) {
+    const char* name = fmt == k::kKvInt8 ? "dense int8" : "dense fp16";
+    k::QsaShapes s = k::qsa_real_shapes();
+    s.n_head = 16; s.n_head_kv = 4; s.idx_top_k = k::kDenseTopK;
+    const int64_t N = 10000, n_blocks = (N + 3) / 4, n_slots = 1024, cap = N, NQ = 8;   // 2,500 blocks, 1,024 slots
+    const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
+    std::mt19937 rng(11 + fmt);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    Pools ref, slots, host;
+    ref.alloc(n_blocks, s, fmt, false);
+    slots.alloc(n_slots, s, fmt, false);
+    host.alloc(n_blocks, s, fmt, true);
+    int32_t* ident = dalloc<int32_t>(n_blocks);
+    std::vector<int32_t> hid((size_t) NQ * cap);
+    {
+        std::vector<int32_t> t(n_blocks);
+        for (int64_t i = 0; i < n_blocks; ++i) t[i] = (int32_t) i;
+        ck(cudaMemcpy(ident, t.data(), n_blocks * 4, cudaMemcpyHostToDevice), "ident");
+        for (int64_t q = 0; q < NQ; ++q)
+            for (int64_t i = 0; i < cap; ++i) hid[(size_t) (q * cap + i)] = (int32_t) i;   // the identity rows
+    }
+    k::KvStreamMap m;
+    m.page_table = dalloc<int32_t>(n_blocks);
+    m.slot_block = dalloc<int32_t>(n_slots); m.slot_stamp = dalloc<int32_t>(n_slots); m.slot_ref = dalloc<int32_t>(n_slots);
+    m.miss_block = dalloc<int32_t>(n_slots); m.miss_slot = dalloc<int32_t>(n_slots);
+    m.ctl = dalloc<int32_t>(k::kKvCtlInts);
+    m.n_blocks = n_blocks; m.n_slots = n_slots;
+    k::kv_stream_reset(m, nullptr);
+    float* kc = dalloc<float>(H * D);
+    float* vc = dalloc<float>(H * D);
+    int32_t* step = dalloc<int32_t>(k::kStepCount);
+    int32_t* steps = dalloc<int32_t>(NQ * k::kStepCount);
+    int32_t* ids = dalloc<int32_t>(NQ * cap);
+    ck(cudaMemcpy(ids, hid.data(), hid.size() * 4, cudaMemcpyHostToDevice), "ids");
+    float* q = dalloc<float>(NQ * NH * D);
+    const uint64_t scr = k::qsa_decode_attn_scratch_floats(cap, s);
+    float* scratch = dalloc<float>(NQ * scr);
+    float* out_ref = dalloc<float>(NQ * NH * D);
+    float* out_str = dalloc<float>(NQ * NH * D);
+    std::vector<float> hk(H * D), hv(H * D), hq(NQ * NH * D), a((size_t) NQ * NH * D), b2((size_t) NQ * NH * D);
+    int batches = 0, bad = 0, segmented = 0;
+    for (int64_t pos = 0; pos < N; ++pos) {
+        for (auto& x : hk) x = nd(rng) * ((pos % 17 == 0) ? 30.f : 1.f);
+        for (auto& x : hv) x = nd(rng);
+        const int32_t st[4] = {(int32_t) pos, (int32_t) (pos + 1), (int32_t) ((pos + 1) / 4), 0};
+        ck(cudaMemcpy(kc, hk.data(), hk.size() * 4, cudaMemcpyHostToDevice), "k");
+        ck(cudaMemcpy(vc, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice), "v");
+        ck(cudaMemcpy(step, st, sizeof(st), cudaMemcpyHostToDevice), "step");
+        append(ref, ident, step, kc, vc, s, fmt, nullptr);
+        append(slots, m.page_table, step, kc, vc, s, fmt, &host.p);
+        if (pos % 397 != 396 && pos != N - 1) continue;
+        const int n_q = 1 + (int) (rng() % NQ);
+        std::vector<int32_t> hst(NQ * 4, 0);
+        for (int t = 0; t < n_q; ++t) {   // a verify window: the last n_q positions, each reading cells 0..p
+            const int64_t p = std::max<int64_t>(0, pos - (n_q - 1 - t)), n_kv = p + 1;
+            hst[t * 4 + 0] = (int32_t) p; hst[t * 4 + 1] = (int32_t) n_kv; hst[t * 4 + 2] = (int32_t) (n_kv / 4);
+            hst[t * 4 + 3] = (int32_t) n_kv;
+        }
+        segmented += (pos + 1) / 4 >= n_slots;
+        for (auto& x : hq) x = nd(rng);
+        ck(cudaMemcpy(steps, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice), "steps");
+        ck(cudaMemcpy(q, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice), "q");
+        k::qsa_decode_attn_batch(q, ref.attn(ident), ids, steps, cap, s, scratch, out_ref, n_q, nullptr);
+        k::kv_stream_dense_attn(q, slots.attn(m.page_table), m, host.p, fmt, ids, steps, n_q, cap, s, scratch, out_str,
+                                nullptr);
+        ck(cudaDeviceSynchronize(), "batch");
+        ck(cudaMemcpy(a.data(), out_ref, (size_t) n_q * NH * D * 4, cudaMemcpyDeviceToHost), "a");
+        ck(cudaMemcpy(b2.data(), out_str, (size_t) n_q * NH * D * 4, cudaMemcpyDeviceToHost), "b");
+        if (std::memcmp(a.data(), b2.data(), (size_t) n_q * NH * D * 4) != 0)
+            if (bad++ < 5) std::fprintf(stderr, "  %s pos %lld n_q %d: streamed attention differs\n", name, (long long) pos, n_q);
+        ++batches;
+    }
+    const k::KvStreamCounters c = k::kv_stream_counters(m);
+    std::printf("  %s: %d batches (%d past the slots), %llu block lookups, %llu misses, overflow %d, %d failures\n", name,
+                batches, segmented, (unsigned long long) c.lookups, (unsigned long long) c.misses, (int) c.overflow, bad);
+    if (c.overflow || c.misses == 0 || segmented == 0) ++bad;
+    // the negative control: the plain resolve of the last window's every block cannot fit, so it must overflow
+    k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, 1, cap, s, nullptr);
+    const bool ov = k::kv_stream_counters(m).overflow;
+    std::printf("  %s: one unsegmented resolve of %lld blocks into %lld slots overflows: %s\n", name,
+                (long long) n_blocks, (long long) n_slots, ov ? "yes" : "NO");
+    if (!ov) ++bad;
+    return bad == 0;
+}
 }  // namespace
 
 int main() {
     std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
     const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), d = run(k::kKvHybrid);
-    if (!a || !b || !c || !d) ++g_fail;
+    const bool e = run_dense(k::kKvF16), f = run_dense(k::kKvInt8);
+    if (!a || !b || !c || !d || !e || !f) ++g_fail;
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

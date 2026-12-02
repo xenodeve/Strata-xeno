@@ -43,4 +43,15 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
 
+/// Cells per attention chunk (the split-K unit of `qsa_decode_attn_batch`).
+int64_t qsa_decode_attn_chunk_cells();
+
+/// #346: `qsa_decode_attn_batch` in two halves, for a streamed dense (GQA 4) layer: chunks [chunk0, chunk0 + n_here)
+/// of the selection into the scratch (the partials the batch call writes, at the same scratch slots), then the merge
+/// of every chunk. Chunk calls that cover every chunk, then the merge, equal the batch call bit for bit. Capturable.
+void qsa_decode_attn_chunks(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* scratch, int64_t n_q, int64_t chunk0, int64_t n_here,
+                            void* stream);
+void qsa_decode_attn_merge(const float* scratch, int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
+
 }  // namespace strata::kernels

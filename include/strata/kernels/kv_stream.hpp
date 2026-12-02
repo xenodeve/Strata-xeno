@@ -89,6 +89,17 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream);
 
+/// #346: attention for a dense layer (GQA 4: every query's ids are the identity, width n_kv) whose blocks outnumber
+/// the slots. The selection is attended in segments of at most `n_slots * page_size` cells, chunk-aligned: each
+/// segment's blocks are resolved (as `kv_stream_resolve`, over ids [i0, i1) only) and its chunks attended
+/// (`qsa_decode_attn_chunks`), then every chunk is merged once (`qsa_decode_attn_merge`). The partials are the resident
+/// batch call's, so the output equals `qsa_decode_attn_batch` over a resident pool bit for bit. Capturable: the
+/// segment count comes from `cap`, the live width from `steps`. Requires the queries' rows to name the same cells
+/// per index (a dense selection), so a segment never names more blocks than there are slots.
+void kv_stream_dense_attn(const float* q, const QsaAttnPools& slots, const KvStreamMap& m, const KvHostPools& host,
+                          int fmt, const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
+                          float* scratch, float* attn, void* stream);
+
 /// The static ring table `block -> block % n_slots`.
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream);
 
