@@ -26,10 +26,12 @@ namespace {
 struct FakeSource : strata::core::ExpertSource {
     std::vector<uint8_t> bytes;
     int64_t unpinned = -1;
+    int64_t unaliased = -1;   // pinned, but no device alias (the copy-kernel / direct modes cannot read it)
     const uint8_t* blob(int64_t layer, int64_t expert) override { (void) layer; (void) expert; return bytes.data(); }
     bool pinned(int64_t layer, int64_t expert) const override { (void) layer; return expert != unpinned; }
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override {
-        return pinned(layer, expert) ? (const uint8_t*) (uintptr_t) (0x100000 + 16 * expert) : nullptr;
+        return pinned(layer, expert) && expert != unaliased ? (const uint8_t*) (uintptr_t) (0x100000 + 16 * expert)
+                                                            : nullptr;
     }
 };
 
@@ -141,6 +143,24 @@ int main() {
         src.unpinned = -1;
         expect(d.failed, "gpu-only: an unpinned miss fails the window");
         expect(d.tier_entries[3] == 0 && d.multi_entries == 0, "gpu-only: the unpinned miss is not computed on the CPU");
+    }
+    {   // gpu_readable: pinned, and in the copy-kernel / direct modes (pcie_mode 1, 2) a device alias as well
+        src.unaliased = 43;
+        src.unpinned = 42;
+        expect(src.gpu_readable(0, 41, 0) && src.gpu_readable(0, 41, 2), "gpu_readable: a pinned, aliased blob");
+        expect(src.gpu_readable(0, 43, 0) && !src.gpu_readable(0, 43, 1) && !src.gpu_readable(0, 43, 2),
+               "gpu_readable: no alias is enough for DMA only");
+        expect(!src.gpu_readable(0, 42, 0), "gpu_readable: an unpinned blob");
+        src.unpinned = -1;
+        // the mode on, the copy-kernel mode, a miss without a device alias: fails, no CPU fallback
+        Plan p(kTok * kK, kTok * kK);
+        p.sink.pcie_mode = 2;
+        strata::core::ExpertDispatch d;
+        d.gpu_only = true;
+        dispatch(d, p);
+        src.unaliased = -1;
+        expect(d.failed, "gpu-only: an unaliased miss fails the window in the copy-kernel mode");
+        expect(d.tier_entries[3] == 0 && d.multi_entries == 0, "gpu-only: the unaliased miss is not computed on the CPU");
     }
     {   // the mode on, staging smaller than the window's misses (the default 16): fails, no CPU fallback
         Plan p(kTok * kK, 16);

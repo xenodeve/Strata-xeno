@@ -3663,10 +3663,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 } else {
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
                     if (miss_rank >= nmiss - m && fetches < P.staging_cap && fetches < kMaxWindowEntries) {
-                        const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
-                        // #348: the kernel / direct modes read the blob through its device alias (ptr2 below)
-                        if (src != nullptr && d.gpu_only && P.pcie_mode != 0 && d.src->device_alias(d.layers, e) == nullptr)
-                            src = nullptr;
+                        // #348 gpu-only: the kernel / direct modes also need the device alias ptr2 reads below
+                        const bool readable = d.gpu_only ? d.src->gpu_readable(d.layers, e, P.pcie_mode)
+                                                         : d.src->pinned(d.layers, e);
+                        const uint8_t* src = readable ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
                             kd = 1;
                             dma_src[fetches] = src;
