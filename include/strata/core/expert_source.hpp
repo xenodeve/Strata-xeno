@@ -181,6 +181,11 @@ public:
     virtual void begin_layer(int64_t layer, const int32_t* ids, int64_t k) { (void) layer; (void) ids; (void) k; }
     /// Plan v0.3 P6: the DEVICE address of a pinned, mapped blob (the GPU can read it over PCIe), or null.
     virtual const uint8_t* device_alias(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return nullptr; }
+    /// #348: whether the verify window's PCIe share can stage this blob in `pcie_mode` (GpuPlanSink::pcie_mode): pinned,
+    /// and for the direct (1) and copy-kernel (2) modes also a device alias the GPU reads it through.
+    bool gpu_readable(int64_t layer, int64_t expert, int pcie_mode) const {
+        return pinned(layer, expert) && (pcie_mode == 0 || device_alias(layer, expert) != nullptr);
+    }
     /// #11 capacity mode: whether the host holds the expert now (a source without an NVMe tier always does).
     virtual bool resident(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return true; }
     /// #11: bring an NVMe-tier expert into the host tier and return its bytes (null on a read failure: never stale
