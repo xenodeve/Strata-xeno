@@ -597,6 +597,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         sink_.fetch = &Verifier::fetch_dma;
         sink_.ctx = this;
     }
+    staging_blobs_ = staging_blobs(gpu_only_, (int64_t) T, (int64_t) K);   // #348: kStagingBlobs unless gpu-only
 
     // APR: the rotated copy of the expert input (nat_xr_, T x N floats) only where a layer's gate/up is
     // Hadamard-folded; its one reader is that layer's f.had_gu branch in the expert-input step below
@@ -632,7 +633,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
-        staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
+        staging_ = b.take<uint8_t>((uint64_t) staging_blobs_ * strata::kernels::cpu::expert_layout().max_blob);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
         nat_xr_ = had_gu_any ? b.take<float>(T * N) : nullptr;
@@ -702,7 +703,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         had_sh_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) g.n_ff), (int) g.n_ff);
     }
     sink_.staging = (unsigned long long) staging_;
-    sink_.staging_cap = kStagingBlobs;
+    sink_.staging_cap = staging_blobs_;
     (void) TS;
     if (cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "verify: copy stream create failed";
@@ -1649,7 +1650,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
                 else wait_flag_ge(m_flagB_, ring, cs);             // the PCIe share is in staging (DMA) or mapped
                 if (sink_.pcie_mode == 2) {                        // stage it with a copy kernel, then point at staging
-                    const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+                    const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
                     uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
                     fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
                     rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
@@ -1657,7 +1658,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 21, grp);
                 // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none, so its
                 // launch is kPcieGroupRows block rows striding over the groups, not cap of them (upstream #363)
-                grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out);
+                grouped(p_ptr2, p_start2, p_counts + 2, gpu_only_ ? 0 : kPcieGroupRows, hit_out);   // #348: gpu-only, the VRAM call's layout
             }
             stamp(l, 22, grp);
             if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
@@ -2387,7 +2388,7 @@ void Verifier::set_plan_slot(int grp) {
     sink_.ptr2 = sink_.ptr + cap;
     sink_.start2 = base + ptr_off + 4 * cap;
     const int G = last_batch_ ? 1 : (groups_[last_t_] > 0 ? groups_[last_t_] : 1);
-    const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+    const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
     sink_.staging_cap = per;
 }

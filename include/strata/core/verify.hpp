@@ -311,6 +311,16 @@ public:
     /// False when the dispatch never gives the GPU a PCIe share (`pcie_num == 0`): the captured window then skips
     /// that share's wait and its empty grouped launches.  Set before the first `run`.
     void set_pcie_share(bool on) { pcie_share_ = on; }
+    /// #348 --gpu-only-experts (test mode, off by default): staging holds a whole window's misses (the dispatch makes
+    /// every miss a PCIe-share group), and the PCIe groups launch like the VRAM groups (one block row per possible
+    /// group, the same kernel layout) so an expert's result does not depend on whether it was resident.  Set before
+    /// `init`, which carves staging.
+    void set_gpu_only(bool on) { gpu_only_ = on; }
+    /// The staging slots `init` carves for a window of up to `max_t` tokens of `k` experts: kStagingBlobs, or with
+    /// --gpu-only-experts a split window's two token groups' worst case (each ceil(max_t / 2) * k distinct misses).
+    static int64_t staging_blobs(bool gpu_only, int64_t max_t, int64_t k) {
+        return gpu_only ? 2 * ((max_t + 1) / 2) * k : kStagingBlobs;
+    }
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
     double ms_launch = 0, ms_tail = 0;   // cudaGraphLaunch; after the last pool until the window's stream is done
@@ -515,6 +525,8 @@ private:
     uint8_t* staging_ = nullptr;                                  // VRAM slots for the PCIe share of the misses
     static constexpr int64_t kStagingBlobs = 16;
     static constexpr int64_t kPcieGroupRows = 4;                  // the PCIe call's groups side by side (of <= 16)
+    bool gpu_only_ = false;                                       // #348 set_gpu_only
+    int64_t staging_blobs_ = kStagingBlobs;                       // the slots carved (staging_blobs, set in init)
     uint8_t* hit_xq_ = nullptr;
     uint8_t* nat_xq_ = nullptr;   // plan v0.3 P6: q8_1 activations for a native pack's grouped experts
     float* nat_xr_ = nullptr;     // APR: the Hadamard-rotated expert input (the shared expert and the CPU keep xm); nullptr
