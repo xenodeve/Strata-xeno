@@ -138,7 +138,10 @@ def run_engine(exe: pathlib.Path, gguf, pack, tokens: list, max_new: int, work: 
     logpos = work / "logpos.tsv"
     if logpos.exists():
         logpos.unlink()
-    cmd = [str(exe), "--pack", str(pack), "--native", str(gguf), "--tokens", ",".join(map(str, tokens)),
+    # DKV P1: through a file, since a long prompt's ids pass Windows' ~32K-character command-line limit
+    tok_file = work / "tokens.txt"
+    tok_file.write_text(",".join(map(str, tokens)), encoding="ascii")
+    cmd = [str(exe), "--pack", str(pack), "--native", str(gguf), "--tokens-file", str(tok_file),
            "--max-new", str(max_new), "--max-context", str(max(1024, len(tokens) + max_new + 64)),
            "--dump-logits", str(dump)] + extra
     env = dict(os.environ, STRATA_LOGPOS=str(logpos))
