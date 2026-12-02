@@ -19,12 +19,14 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
 #include <vector>
 
 int main(int argc, char** argv) {
+    std::FILE* dump = std::getenv("STRATA_PARITY_DUMP") ? std::fopen(std::getenv("STRATA_PARITY_DUMP"), "wb") : nullptr;
     const std::string dir = argc > 1 ? argv[1] : "logs/iq_fixture";
     const char* names[] = {"IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_M", "IQ4_NL", "IQ4_XS", "Q2_0", "Q3_K", "NVFP4"};
     int failures = 0, missing = 0;
@@ -62,6 +64,7 @@ int main(int argc, char** argv) {
             strata::kernels::iq_dequant_f32(type, dw, (int64_t) rows * cols, dq, s);
             std::vector<float> got(ref.size());
             cudaMemcpy(got.data(), dq, got.size() * 4, cudaMemcpyDeviceToHost);
+            if (dump) std::fwrite(got.data(), 4, got.size(), dump);
             double num = 0, den = 0;
             for (size_t i = 0; i < ref.size(); ++i) { num += std::fabs(got[i] - ref[i]); den += std::fabs(ref[i]); }
             dq_err = num / (den + 1e-30);
@@ -89,6 +92,7 @@ int main(int argc, char** argv) {
                                              dy + (size_t) c * rows, cols, rows, 1, s);
             cudaStreamSynchronize(s);
             cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+            if (dump) std::fwrite(y.data(), 4, y.size(), dump);
             for (int nc = 2; nc <= MC; ++nc) {
                 strata::kernels::native_mmvq(type, dw, xq, dy, cols, rows, nc, s);
                 cudaStreamSynchronize(s);
