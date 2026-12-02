@@ -563,31 +563,45 @@ def full_check(a) -> int:
             "%s alone %.2e stack %.2e" % (name, row[name]["alone_rel"], row[name]["stack_rel"]) for name, _, _ in arms)
             + "  (%.0f s)" % row["seconds"], flush=True)
         del hf_layer, sd, conv, Wl, lsrc
+        if a.json:   # DKV P1: a long run keeps its per-layer rows as it goes
+            pathlib.Path(a.json).write_text(json.dumps(report, indent=1), encoding="utf-8")
     if g.n_layers == len(g.layer_types):
+        # DKV P1: row chunks, not whole float64 matrices. At 4,096 rows one full-vocab float64 matrix is ~8 GB, and the
+        # old block held four of them at once; the numbers per row are the same.
+        CH = 256
+        emb64 = emb.T.astype(np.float64)
         normed = [(_rms1(h[0].numpy().astype(np.float64), hf_norm, g.eps)) for h in hf_h]
-        hf_logits = [n @ emb.T.astype(np.float64) for n in normed]
         if a.save_hf:   # DKV P1: the local HF oracle for the real engine's per-position curve (torch is CPU-only here)
-            np.save(pathlib.Path(a.save_hf + "-logits.npy"), hf_logits[0].astype(np.float16))
             np.save(pathlib.Path(a.save_hf + "-tokens.npy"), np.array(prompts[0], dtype=np.int64))
+            hf_mm = np.lib.format.open_memmap(pathlib.Path(a.save_hf + "-logits.npy"), mode="w+", dtype=np.float16,
+                                              shape=(normed[0].shape[0], emb64.shape[1]))
+            for s0 in range(0, normed[0].shape[0], CH):
+                hf_mm[s0:s0 + CH] = (normed[0][s0:s0 + CH] @ emb64).astype(np.float16)
+            hf_mm.flush()
+            del hf_mm
         report["logits"] = {}
         for name, _, _ in arms:
             agree, n_tok, mx, kls = 0, 0, 0.0, []
             for i, p in enumerate(prompts):
-                lg = np.stack([engines[name][i].head(R[name][i][tpos]) for tpos in range(len(p))]).astype(np.float64)
-                ref = hf_logits[i]
-                agree += int((lg.argmax(1) == ref.argmax(1)).sum())
+                for s0 in range(0, len(p), CH):
+                    rows = range(s0, min(s0 + CH, len(p)))
+                    ref = normed[i][s0:s0 + CH] @ emb64
+                    lg = np.stack([engines[name][i].head(R[name][i][tpos]) for tpos in rows]).astype(np.float64)
+                    agree += int((lg.argmax(1) == ref.argmax(1)).sum())
+                    mx = max(mx, float(np.abs(lg - ref).max()))
+                    lp = ref - ref.max(1, keepdims=True)
+                    lp = lp - np.log(np.exp(lp).sum(1, keepdims=True))
+                    lq = lg - lg.max(1, keepdims=True)
+                    lq = lq - np.log(np.exp(lq).sum(1, keepdims=True))
+                    kls += (np.exp(lp) * (lp - lq)).sum(1).tolist()
                 n_tok += len(p)
-                mx = max(mx, float(np.abs(lg - ref).max()))
-                lp = ref - ref.max(1, keepdims=True)
-                lp = lp - np.log(np.exp(lp).sum(1, keepdims=True))
-                lq = lg - lg.max(1, keepdims=True)
-                lq = lq - np.log(np.exp(lq).sum(1, keepdims=True))
-                kls += (np.exp(lp) * (lp - lq)).sum(1).tolist()
             report["logits"][name] = {"top1_agree": agree, "tokens": n_tok, "max_abs": mx,
                                       "kl_mean": float(np.mean(kls)), "kl_max": float(np.max(kls)),
                                       "kl_rows": kls}
             print("logits %-10s top-1 %d/%d  max|d| %.3f  KL mean %.2e max %.2e" % (
                 name, agree, n_tok, mx, np.mean(kls), np.max(kls)), flush=True)
+            if a.json:   # each arm's result is kept as soon as it exists
+                pathlib.Path(a.json).write_text(json.dumps(report, indent=1), encoding="utf-8")
     if a.json:
         pathlib.Path(a.json).write_text(json.dumps(report, indent=1), encoding="utf-8")
     print("DONE %.0f s" % (time.time() - t0), flush=True)
