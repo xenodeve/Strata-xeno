@@ -68,7 +68,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from gguf_writer import GGUFWriter  # noqa: E402
 
-GGML_ID = {"F32": 0, "Q8_0": 8, "BF16": 30}
+GGML_ID = {"F32": 0, "Q8_0": 8, "BF16": 30, "NVFP4": 40}
 FILE_TYPE_MOSTLY_Q8_0 = 7
 HF_PREFIX = "model.language_model."
 TOOL = "tools/qwen35_to_qwen4exp.py"
@@ -384,8 +384,23 @@ def _t(name, type_name, arr: np.ndarray, scale: float = 1.0, proj: str = "Q8_0")
 
 
 # ------------------------------------------------------------------ the mapping
-def plan(g: Geometry) -> list:
-    """Every tensor written, as (name, type, GGUF shape), in file order.  The mapping below is checked against it."""
+def plan(g: Geometry, nv=None) -> list:
+    """Every tensor written, as (name, type, GGUF shape), in file order.  The mapping below is checked against it.
+    With `nv` (an Nvfp4Gguf), each layer projection the NVFP4 file holds as NVFP4 is NVFP4, followed by its
+    `.scale` (F32, one value: weight_scale_2, the output multiplier)."""
+    rows = _plan_q8(g)
+    if nv is None:
+        return rows
+    out = []
+    for name, t, shape in rows:
+        if t == "Q8_0" and name.startswith("blk.") and nv.has(nvfp4_name(name)):
+            out += [(name, "NVFP4", shape), (name.replace(".weight", ".scale"), "F32", [1])]
+        else:
+            out.append((name, t, shape))
+    return out
+
+
+def _plan_q8(g: Geometry) -> list:
     E, H = g.n_embd, g.hc_dim
     rows = [("token_embd.weight", "Q8_0", [E, g.vocab]),
             ("output_hc_norm.weight", "F32", [H]),
@@ -447,11 +462,13 @@ def convert_globals(src: SafetensorsSource, g: Geometry, proj: str = "Q8_0") -> 
     return out
 
 
-def convert_layer(src: SafetensorsSource, g: Geometry, l: int, proj: str = "Q8_0") -> dict:
+def convert_layer(src: SafetensorsSource, g: Geometry, l: int, proj: str = "Q8_0", nv=None) -> dict:
     hf = lambda s: src.get("%slayers.%d.%s" % (HF_PREFIX, l, s))  # noqa: E731
     p = "blk.%d." % l
     out = {}
     put = lambda t: out.__setitem__(t.name, t)  # noqa: E731
+    if nv is not None:   # #347: the NVFP4 file's projections verbatim (the same row order as this mapping) + scale
+        put = nvfp4_put(nv, put)
     zeros = lambda *s: np.zeros(s, np.float32)  # noqa: E731
     for part, norm in (("attn", "input_layernorm.weight"), ("ffn", "post_attention_layernorm.weight")):
         put(_t(p + "hc_%s_norm.weight" % part, "F32", _hc_norm(hf(norm), g)))
@@ -640,27 +657,121 @@ class StreamingGGUF(GGUFWriter):
 
 def _nbytes(type_name: str, shape) -> int:
     n = int(np.prod(shape))
-    return {"F32": 4 * n, "BF16": 2 * n, "Q8_0": n // 32 * 34}[type_name]
+    return {"F32": 4 * n, "BF16": 2 * n, "Q8_0": n // 32 * 34, "NVFP4": n // 64 * 36}[type_name]
 
 
-def groups(src: SafetensorsSource, g: Geometry, rows: list, log=print):
+# ------------------------------------------------------------------ NVFP4 projections from llama.cpp's file (#347)
+# The 4B's NVFP4 model as MIP's PC layer runs it: llama.cpp's GGUF of the AxionML ModelOpt checkpoint.  Each projection
+# is NVFP4 (block_nvfp4: 4 UE4M3 sub-block scales + 32 bytes of E2M1 codes per 64 values) with `<name>.scale`
+# (weight_scale_2, multiplied into the output) and `<name>.input_scale` (W4A4 only, not used).  Its row order is this
+# mapping's (llama.cpp applies the same value-head reorder: per-row correlation >= 0.9947 against the HF weights through
+# convert_layer, layers 0 and 3, DKV p2/nvfp4_map.py), so the blocks are copied verbatim.
+E2M1 = np.array([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12], np.float32)   # ggml kvalues_fp4 (doubled)
+
+
+def ue4m3_half(d: np.ndarray) -> np.ndarray:
+    """ggml_ue4m3_to_fp32 (with its x0.5 for the doubled E2M1 table); 0 and 0x7F are 0."""
+    d = d.astype(np.int64)
+    e, m = (d >> 3) & 0xF, d & 0x7
+    v = np.where(e == 0, np.ldexp(m.astype(np.float64), -9), np.ldexp(1.0 + m / 8.0, e - 7))
+    return np.where((d == 0) | (d == 0x7F), 0.0, v * 0.5).astype(np.float32)
+
+
+def dequantize_nvfp4(raw: bytes) -> np.ndarray:
+    """ggml's dequantize_row_nvfp4, flat float32 (no weight_scale_2)."""
+    b = np.frombuffer(raw, np.uint8).reshape(-1, 36)
+    d, qs = ue4m3_half(b[:, :4]), b[:, 4:].reshape(-1, 4, 8)
+    lo, hi = E2M1[qs & 0x0F], E2M1[qs >> 4]
+    return (np.concatenate([lo, hi], axis=2) * d[:, :, None]).reshape(-1).astype(np.float32)
+
+
+def bf16_round_np(x: np.ndarray) -> np.ndarray:
+    """float32 to the nearest bf16 (ties to even), as float32."""
+    u = np.ascontiguousarray(x, np.float32).view(np.uint32).astype(np.uint64)
+    u = ((u + 0x7FFF + ((u >> 16) & 1)) >> 16) << 16
+    return u.astype(np.uint32).view(np.float32)
+
+
+def nvfp4_name(engine_name: str) -> str:
+    """The llama.cpp tensor an engine projection comes from (the dense FFN is the engine's shared expert)."""
+    return engine_name.replace("_shexp", "")
+
+
+def nvfp4_tensors(nv, t: "Tensor", factor: float) -> list:
+    """The projection `t` (the Q8_0 path's, for its name and shape) as the NVFP4 file's blocks plus its .scale
+    (weight_scale_2 x factor: the shared expert's down carries the x2 of the scalar gate sigmoid(0) here, exactly)."""
+    ln = nvfp4_name(t.name)
+    raw, shape = nv.blocks(ln)
+    if list(shape) != list(t.shape):
+        raise ValueError("%s: NVFP4 file %s, this mapping %s" % (t.name, shape, t.shape))
+    s = np.float32(nv.scale(ln)) * np.float32(factor)
+    return [Tensor(t.name, "NVFP4", list(shape), bytes(raw)),
+            Tensor(t.name.replace(".weight", ".scale"), "F32", [1], np.array([s], "<f4").tobytes())]
+
+
+def nvfp4_put(nv, put):
+    """convert_layer's `put` with the NVFP4 file in front: a Q8_0 projection the file holds as NVFP4 becomes its blocks
+    and .scale; ssm_alpha / ssm_beta (BF16 readers in the engine) become the file's NVFP4 weights x scale, in BF16."""
+    def put_nv(t):
+        ln = nvfp4_name(t.name)
+        if t.type_name == "Q8_0" and nv.has(ln):
+            for x in nvfp4_tensors(nv, t, 2.0 if t.name.endswith("ffn_down_shexp.weight") else 1.0):
+                put(x)
+        elif t.type_name == "BF16" and t.name.endswith(("ssm_alpha.weight", "ssm_beta.weight")) and nv.has(ln):
+            raw, shape = nv.blocks(ln)
+            if list(shape) != list(t.shape):
+                raise ValueError("%s: NVFP4 file %s, this mapping %s" % (t.name, shape, t.shape))
+            w = dequantize_nvfp4(raw) * np.float32(nv.scale(ln))
+            put(_t(t.name, "BF16", bf16_round_np(w).reshape(shape[1], shape[0])))
+        else:
+            put(t)
+    return put_nv
+
+
+class Nvfp4Gguf:
+    """llama.cpp's NVFP4 GGUF, read through gguf-py: has / blocks / scale by llama.cpp tensor name."""
+
+    def __init__(self, path):
+        try:
+            from gguf import GGUFReader, GGMLQuantizationType
+        except ImportError:
+            sys.path.insert(0, os.environ.get("STRATA_GGUF_PY", str(HERE.parent / "third_party" / "llama.cpp" / "gguf-py")))
+            from gguf import GGUFReader, GGMLQuantizationType
+        self.r = GGUFReader(str(path))
+        self.t = {t.name: t for t in self.r.tensors}
+        self.nvfp4 = GGMLQuantizationType.NVFP4
+
+    def has(self, name):
+        t = self.t.get(name)
+        return t is not None and t.tensor_type == self.nvfp4 and name.replace(".weight", ".scale") in self.t
+
+    def blocks(self, name):
+        t = self.t[name]
+        return np.asarray(t.data).tobytes(), [int(x) for x in t.shape]
+
+    def scale(self, name):
+        return float(np.asarray(self.t[name.replace(".weight", ".scale")].data).reshape(-1)[0])
+
+
+def groups(src: SafetensorsSource, g: Geometry, rows: list, log=print, nv=None):
     out = convert_globals(src, g)
     check_against_plan(out, rows)
     yield out
     for l in range(g.n_layers):
         t0 = time.time()
-        grp = convert_layer(src, g, l)
+        grp = convert_layer(src, g, l, nv=nv)
         check_against_plan(grp, rows)
         log("  layer %2d %-9s %.1f s" % (l, "attention" if g.is_attention(l) else "GDN", time.time() - t0))
         yield grp
 
 
-def write_gguf(path, src: SafetensorsSource, g: Geometry, arch: str, tokenizer, source: str, log=print) -> None:
+def write_gguf(path, src: SafetensorsSource, g: Geometry, arch: str, tokenizer, source: str, log=print,
+               nv=None) -> None:
     w = StreamingGGUF()
     for k, t, v in metadata(g, arch, tokenizer, source):
         w.add(k, v, t)
-    rows = plan(g)
-    w.write_stream(path, [(n, t, s) for n, t, s in rows], groups(src, g, rows, log))
+    rows = plan(g, nv)
+    w.write_stream(path, [(n, t, s) for n, t, s in rows], groups(src, g, rows, log, nv))
 
 
 def write_pack(gguf_path, out_dir) -> int:
@@ -736,6 +847,8 @@ def main() -> int:
     ap.add_argument("--gguf", help="write the native GGUF here")
     ap.add_argument("--pack", help="write the pack (index.txt, dense.bin, tokenizer/) here, from --gguf")
     ap.add_argument("--arch", default="qwen35dense", help="general.architecture (default qwen35dense)")
+    ap.add_argument("--nvfp4-gguf", help="#347: every layer projection this llama.cpp GGUF holds as NVFP4 (MIP's 4B), "
+                                         "verbatim with its weight_scale_2, instead of Q8_0 from the HF weights")
     ap.add_argument("--plan", action="store_true", help="print the tensor table and stage 2's refusals")
     a = ap.parse_args()
 
@@ -769,7 +882,8 @@ def main() -> int:
     tok = hf_tokenizer(meta_dir, g.vocab)
     source = "https://huggingface.co/%s" % (a.hf_repo or "Qwen/Qwen3.5-4B")
     t0 = time.time()
-    write_gguf(a.gguf, src, g, a.arch, tok, source)
+    nv = Nvfp4Gguf(a.nvfp4_gguf) if a.nvfp4_gguf else None
+    write_gguf(a.gguf, src, g, a.arch, tok, source, nv=nv)
     print("%s: %d tensors, %.2f GiB, %.0f s" % (a.gguf, len(rows), os.path.getsize(a.gguf) / 2**30, time.time() - t0))
     if a.pack:
         return write_pack(a.gguf, a.pack)

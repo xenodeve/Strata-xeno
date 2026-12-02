@@ -422,6 +422,107 @@ class TinyConversion(unittest.TestCase):
         self.assertLess(rel(got, self.hf_logits), 1e-4)
 
 
+# ------------------------------------------------------------------ NVFP4 projections (#347, DKV P2)
+def random_nvfp4(rng, rows: int, cols: int) -> bytes:
+    """Valid NVFP4 blocks: UE4M3 sub-scales in a normal range (no 0x7F/0xFF), any E2M1 codes."""
+    nb = rows * cols // 64
+    d = rng.integers(0x28, 0x48, size=(nb, 4), dtype=np.uint8)
+    qs = rng.integers(0, 256, size=(nb, 32), dtype=np.uint8)
+    return np.concatenate([d, qs], axis=1).tobytes()
+
+
+class DictNvfp4:
+    """Nvfp4Gguf's interface over a dict: llama.cpp name -> (raw blocks, [ne0, ne1], weight_scale_2)."""
+
+    def __init__(self, t: dict):
+        self.t = t
+
+    def has(self, name):
+        return name in self.t
+
+    def blocks(self, name):
+        return self.t[name][0], list(self.t[name][1])
+
+    def scale(self, name):
+        return self.t[name][2]
+
+
+class Nvfp4Conversion(unittest.TestCase):
+    """--nvfp4-gguf: a projection the NVFP4 file holds as NVFP4 is copied verbatim with its weight_scale_2 (x2 on the
+    shared expert's down, the Q8_0 path's factor); anything else stays the Q8_0 path's."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cfg = tiny_config()
+        cls.g = C.Geometry.from_config(cls.cfg, hc=4, hc_lr=8)
+        cls.src = DictSource(tiny_weights(cls.cfg))
+        rng = np.random.default_rng(11)
+        q8 = convert_all(cls.src, cls.g, "Q8_0")
+        t = {}
+        for name, tensor in q8.items():   # every projection whose input width NVFP4 can block (a multiple of 64)
+            ln = name.replace("_shexp", "")
+            if tensor.type_name == "Q8_0" and name.startswith("blk.") and tensor.shape[0] % 64 == 0:
+                t[ln] = (random_nvfp4(rng, tensor.shape[1], tensor.shape[0]), tensor.shape, float(rng.uniform(1e-4, 2e-4)))
+        for name, tensor in q8.items():   # ssm_alpha / ssm_beta, NVFP4 in MIP's file too
+            if name.endswith(("ssm_alpha.weight", "ssm_beta.weight")):
+                t[name] = (random_nvfp4(rng, tensor.shape[1], tensor.shape[0]), tensor.shape, 1.5e-4)
+        cls.nv = DictNvfp4(t)
+        cls.out = C.convert_globals(cls.src, cls.g)
+        for l in range(cls.g.n_layers):
+            cls.out.update(C.convert_layer(cls.src, cls.g, l, nv=cls.nv))
+
+    def test_dequantize_nvfp4_is_ggml(self):
+        raw = random_nvfp4(np.random.default_rng(5), 4, 128)
+        mine = C.dequantize_nvfp4(raw)
+        try:
+            from _paths import gguf_py
+            sys.path.insert(0, gguf_py())
+        except SystemExit:
+            sys.path.append(str(ROOT.parents[2] / "third_party" / "llama.cpp" / "gguf-py"))
+        try:
+            from gguf import GGMLQuantizationType as Q, quants
+            ref = quants.dequantize(np.frombuffer(raw, np.uint8), Q.NVFP4).reshape(-1)
+        except (ImportError, AttributeError):
+            self.skipTest("gguf-py without NVFP4 not found")
+        self.assertTrue(np.array_equal(mine, ref.astype(np.float32)))
+
+    def test_plan_and_tensors_agree(self):
+        rows = C.plan(self.g, nv=self.nv)
+        self.assertEqual(sorted(self.out), sorted(n for n, _, _ in rows))
+        C.check_against_plan(self.out, rows)
+        self.assertTrue(any(t == "NVFP4" for _, t, _ in rows))
+        self.assertTrue(any(t == "Q8_0" and n.startswith("blk.") for n, t, _ in rows))   # ffn_down: 96 wide, no NVFP4
+
+    def test_blocks_are_copied_and_scales_carried(self):
+        n_nv = 0
+        for name, t in self.out.items():
+            if t.type_name != "NVFP4":
+                continue
+            ln = name.replace("_shexp", "")
+            raw, shape, s = self.nv.t[ln]
+            self.assertEqual(t.data, raw, name)
+            self.assertEqual(list(t.shape), list(shape), name)
+            sc = self.out[name.replace(".weight", ".scale")]
+            want = np.float32(s) * np.float32(2.0 if name.endswith("ffn_down_shexp.weight") else 1.0)
+            self.assertEqual(sc.type_name, "F32")
+            self.assertEqual(np.frombuffer(sc.data, "<f4")[0], want, name)
+            n_nv += 1
+        self.assertGreater(n_nv, 0)
+
+    def test_alpha_beta_are_the_nvfp4_weights_in_bf16(self):
+        for name in self.out:
+            if not name.endswith(("ssm_alpha.weight", "ssm_beta.weight")):
+                continue
+            raw, shape, s = self.nv.t[name]
+            want = bf16_round(C.dequantize_nvfp4(raw) * np.float32(s)).reshape(shape[1], shape[0])
+            self.assertEqual(self.out[name].type_name, "BF16")
+            self.assertTrue(np.array_equal(self.out[name].values(), want), name)
+
+    def test_nbytes_of_nvfp4(self):
+        self.assertEqual(C._nbytes("NVFP4", [128, 3]), 128 * 3 // 64 * 36)
+        self.assertEqual(C.GGML_ID["NVFP4"], 40)
+
+
 # ------------------------------------------------------------------ the real model (--full)
 PROMPTS = [
     "def fibonacci(n):\n    if n < 2:\n        return n\n    return fibonacci(n - 1) + fibonacci(n - 2)\n",
