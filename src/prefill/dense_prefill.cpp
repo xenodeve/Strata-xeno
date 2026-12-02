@@ -2,6 +2,7 @@
 #include "strata/prefill/dense_prefill.hpp"
 
 #include "strata/core/layer.hpp"
+#include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -274,6 +275,10 @@ bool DensePrefill::run(const int32_t* tokens, int64_t n, int64_t pos0, float* lo
     };
     auto native = [&](const uint16_t* X, const core::WeightRef* w, float* Y, int64_t ldy = 0) {
         gm.native(X, w->native_type, w->native_data, Y, n, w->ne1, w->ne0, ldy);
+        if (w->native_scale != 1.0f) {   // #347 NVFP4: weight_scale_2 on the output (contiguous: no call passes ldy)
+            if (ldy != 0 && ldy != w->ne1) throw std::runtime_error("dense prefill: a scaled matrix with a row stride");
+            scale_inplace(Y, n * w->ne1, w->native_scale, cs);
+        }
     };
     try {
         m.mark(kEmbed);

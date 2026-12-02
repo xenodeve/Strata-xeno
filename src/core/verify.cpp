@@ -1090,6 +1090,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             } else {
                 native_mmvq(w->native_type, w->native_data, xq_, out, n_in, n_out, n, cs);
             }
+            if (w->native_scale != 1.0f) scale_inplace(out, (int64_t) n * n_out, w->native_scale, cs);   // #347 NVFP4
         };
         try {
             if (!is_qsa_layer(g, l)) {
@@ -1119,6 +1120,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     fork(1);
                     native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
                                 df_side_[1]);
+                    if (wg->native_scale != 1.0f)   // #347 NVFP4
+                        scale_inplace(z_ + (size_t) tb * ZV, (int64_t) n * ZV, wg->native_scale, df_side_[1]);
                 }
                 mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
                 stamp(l, 2, grp);
@@ -1222,6 +1225,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     fork(0);
                     native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
                                 (int) (NH * 2 * HD), n, df_side_[0]);
+                    if (wq->native_scale != 1.0f)   // #347 NVFP4
+                        scale_inplace(qfull_ + tb * NH * 2 * HD, (int64_t) n * NH * 2 * HD, wq->native_scale, df_side_[0]);
                     copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
                                       df_side_[0]);
                     norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
@@ -1522,6 +1527,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
             nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
             nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
+            nsw.gate_scale = wsg->native_scale; nsw.up_scale = wsu->native_scale; nsw.down_scale = wsd->native_scale;
             nsw.q8_1 = sh_fork ? sh_xq_ : xq_;
             // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
             // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and

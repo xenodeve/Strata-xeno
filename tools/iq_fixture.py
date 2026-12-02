@@ -61,6 +61,7 @@ LAYOUT = {   # (block values, block bytes) == the vendored gguf-py's GGML_QUANT_
     "IQ4_NL":   (32,  18),
     "IQ4_XS":  (256, 136),
     "Q3_K":    (256, 110),
+    "NVFP4":    (64,  36),   # #347: 4 UE4M3 sub-block scales + 32 bytes of E2M1 codes
 }
 HALF_ONE = struct.pack("<e", 1.0)      # fp16 1.0 = 0x3c00: a tame, exactly-representable scale
 
@@ -72,6 +73,9 @@ def repair_scales(name: str, raw: np.ndarray) -> None:
     it after the 32-byte hmask, 64-byte qs and 12 scale bytes; IQ1_M is "the only one which stores
     the f16 scale in multiple parts" - the fp16 bits are the HIGH NIBBLES of the four uint16s at
     bytes 48..56, so a 1.0 scale is nibbles 3, C, 0, 0 on bytes 49, 51, 54, 55."""
+    if name == "NVFP4":                              # UE4M3 sub-scales 0x38 = 1.0 (no 0x7F NaN code)
+        raw[:, 0:4] = np.uint8(0x38)
+        return
     if name == "Q3_K":
         raw[:, 108:110] = np.frombuffer(HALF_ONE, dtype=np.uint8)
         return
@@ -83,7 +87,7 @@ def repair_scales(name: str, raw: np.ndarray) -> None:
     raw[:, 0:2] = np.frombuffer(HALF_ONE, dtype=np.uint8)
 # name -> (the KERNEL type id written into the .bin header, identical to the gguf-py enum id)
 KERNEL_IDS = {"IQ2_XXS": 16, "IQ2_XS": 17, "IQ2_S": 22, "IQ3_XXS": 18, "IQ3_S": 21,
-              "IQ1_M": 29, "IQ4_NL": 20, "IQ4_XS": 23, "Q2_0": 42, "Q3_K": 11}
+              "IQ1_M": 29, "IQ4_NL": 20, "IQ4_XS": 23, "Q2_0": 42, "Q3_K": 11, "NVFP4": 40}
 
 
 def build(name: str, rows: int, cols: int, seed: int):

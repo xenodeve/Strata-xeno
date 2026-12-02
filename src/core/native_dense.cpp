@@ -296,6 +296,15 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (status != cudaSuccess) {
                     err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
                 }
+                if (tensor.type == 40) {   // #347 NVFP4: its weight_scale_2 is the F32 `<name>.scale` beside it
+                    const std::string sname = tensor.name.substr(0, tensor.name.size() - 7) + ".scale";
+                    const strata::TensorInfo* st = nullptr;
+                    for (const auto& u : gguf.tensors()) if (u.name == sname) st = &u;
+                    if (st == nullptr || st->type != 0 || strata::tensor_payload_bytes(*st) != 4) {
+                        err = "native dense: NVFP4 " + tensor.name + " has no F32 " + sname; return false;
+                    }
+                    std::memcpy(&ref.native_scale, gguf.tensor_data(*st), 4);
+                }
                 max_in = (std::max)(max_in, (int) ref.ne0);
                 total += bytes;
                 allocated += alloc_bytes(bytes);
