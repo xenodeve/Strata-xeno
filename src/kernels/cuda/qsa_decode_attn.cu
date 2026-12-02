@@ -641,19 +641,9 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
     if (g4) {   // the warp-scoring kernel with a group of 4; the S25 lane-cell, gfx906 and pre-sm_75 forms are 12-only
-#define STRATA_ATTN_G4(M) attn_chunk_kernel<M, false, false, false, kG4><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
-        if (kv_mode == 3) STRATA_ATTN_G4(3);
-        else if (kv_mode == 2) STRATA_ATTN_G4(2);
-        else if (kv_mode == 1) STRATA_ATTN_G4(1);
-        else STRATA_ATTN_G4(0);
-#undef STRATA_ATTN_G4
-        attn_merge_kernel<kG4><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks,
-                                                                                       attn, stride);
-        const cudaError_t e = cudaGetLastError();
-        if (e != cudaSuccess) {
-            std::fprintf(stderr, "qsa_decode_attn_batch (GQA 4): %s\n", cudaGetErrorString(e));
-            std::exit(1);
-        }
+        // #346: every chunk, then the merge - the two halves a streamed dense layer runs in segments
+        qsa_decode_attn_chunks(q, pools, ids, steps, cap, s, scratch, n_q, 0, n_chunks, stream);
+        qsa_decode_attn_merge(scratch, cap, s, attn, n_q, stream);
         return;
     }
     // S25: STRATA_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions)

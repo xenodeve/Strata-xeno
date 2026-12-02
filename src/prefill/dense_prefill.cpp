@@ -35,6 +35,12 @@ const char* const kPhaseName[kPhases] = {"embed", "norms+adds", "gdn proj", "gdn
                                          "gdn out proj", "attn proj+norm+rope", "attn kv append", "attn", "attn out proj",
                                          "ffn gate+up", "ffn down", "head"};
 
+// STRATA_DENSE_ATTN_DECODE=1: the attention through the decode kernel, one query at a time (not with KV streaming)
+bool attn_decode_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_DENSE_ATTN_DECODE"); return e && e[0] == '1'; }();
+    return on;
+}
+
 bool timing_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_DENSE_PF_TIMING"); return v && v[0] == '1'; }();
     return on;
@@ -157,7 +163,7 @@ bool DensePrefill::init(const core::WeightTable& wt, const core::ModelGeometry& 
         const core::QsaState& q = ss.qsa_states[ss.qsa_ord0 + j];
         if (q.kv_mode != 1) continue;
         if (q.k_pool == nullptr || q.kv_int8 || q.kv_q4 || q.kv_hybrid || q.kv_rot || q.host.k_pool == nullptr ||
-            [] { const char* e = std::getenv("STRATA_DENSE_ATTN_DECODE"); return e && e[0] == '1'; }()) {
+            attn_decode_on()) {
             err = "dense prefill: KV streaming (--kv-resident) runs with the FP16 cache and the GEMM attention only";
             return false;
         }
@@ -377,7 +383,7 @@ bool DensePrefill::run(const int32_t* tokens, int64_t n, int64_t pos0, float* lo
                 m.mark(kAttn);
                 // an FP16 cache: the attention as GEMMs - every query of the chunk over cells [0, pos0 + n), the
                 // causal mask in the softmax (STRATA_DENSE_ATTN_DECODE=1: the decode kernel, one query at a time)
-                static const bool attn_decode = [] { const char* e = std::getenv("STRATA_DENSE_ATTN_DECODE"); return e && e[0] == '1'; }();
+                const bool attn_decode = attn_decode_on();
                 const bool gemm_attn = !attn_decode && st.k_pool != nullptr && st.v_pool != nullptr && !st.kv_int8 &&
                                        !st.kv_q4 && !st.kv_hybrid && !st.kv_rot;
                 if (gemm_attn) {

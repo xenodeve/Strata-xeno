@@ -1365,6 +1365,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (batch_rec_) {   // each row selects and attends over its own slot's K/V
                     for (int t = tb; t < te; ++t) {
                         const QsaState& sx = slot_ss(t).qsa_states[qi];
+                        if (dense && sx.kv_mode == 1) {   // #346: one plain resolve cannot hold a dense layer's blocks
+                            std::fprintf(stderr, "strata verify: batch slots with a streamed dense layer are not supported\n");
+                            std::exit(1);
+                        }
                         if (!dense) {   // (dense: sel_'s rows are the identity)
                         qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + t * IQ * ID, step_ + t * kStepCount, 1,
                                          max_blocks_, s, scores_ + (size_t) t * max_blocks_, cs);
