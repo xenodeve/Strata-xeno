@@ -297,7 +297,14 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
                 }
                 if (tensor.type == 40) {   // #347 NVFP4: its weight_scale_2 is the F32 `<name>.scale` beside it
-                    const std::string sname = tensor.name.substr(0, tensor.name.size() - 7) + ".scale";
+                    // only qwen35dense reads the scale on every path (verify, DensePrefill); the others
+                    // (gemv_quantized, the single-token shared expert, MTP, PLE) do not, so refuse it there
+                    const strata::MetaValue* arch = gguf.get("general.architecture");
+                    if (arch == nullptr || arch->s != "qwen35dense") {
+                        err = "native dense: NVFP4 " + tensor.name + " is supported for qwen35dense only (#347)"; return false;
+                    }
+                    static const std::string kWeight = ".weight";
+                    const std::string sname = tensor.name.substr(0, tensor.name.size() - kWeight.size()) + ".scale";
                     const strata::TensorInfo* st = nullptr;
                     for (const auto& u : gguf.tensors()) if (u.name == sname) st = &u;
                     if (st == nullptr || st->type != 0 || strata::tensor_payload_bytes(*st) != 4) {

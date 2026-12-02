@@ -866,7 +866,8 @@ def main() -> int:
                 (meta_dir / f).write_bytes(_http_get_all("%s/%s/resolve/%s/%s" % (base, a.hf_repo, a.revision, f)))
     cfg = json.loads((meta_dir / "config.json").read_text(encoding="utf-8"))
     g = Geometry.from_config(cfg)
-    rows = plan(g)
+    nv = Nvfp4Gguf(a.nvfp4_gguf) if a.nvfp4_gguf else None
+    rows = plan(g, nv)
     if a.plan:
         for n, t, s in rows:
             if not n.startswith("blk.") or n.startswith(("blk.0.", "blk.3.")):
@@ -884,7 +885,6 @@ def main() -> int:
     tok = hf_tokenizer(meta_dir, g.vocab)
     source = "https://huggingface.co/%s" % (a.hf_repo or "Qwen/Qwen3.5-4B")
     t0 = time.time()
-    nv = Nvfp4Gguf(a.nvfp4_gguf) if a.nvfp4_gguf else None
     write_gguf(a.gguf, src, g, a.arch, tok, source, nv=nv)
     print("%s: %d tensors, %.2f GiB, %.0f s" % (a.gguf, len(rows), os.path.getsize(a.gguf) / 2**30, time.time() - t0))
     if a.pack:
