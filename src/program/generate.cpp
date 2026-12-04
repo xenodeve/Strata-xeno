@@ -6573,7 +6573,9 @@ int main(int argc, char** argv) {
     mtp.on_draft = [&ple_ahead](int32_t t) { ple_ahead.push(t); };
     // the draft layer's geometry (the canonical model's MTP head), `static` because MtpDrafter keeps a reference; the batch
     // slots' draft-KV copies use this one too
-    static const strata::core::ModelGeometry draft_geometry{};
+    static strata::core::ModelGeometry draft_geometry{};
+    draft_geometry = g;
+    if (g.n_embd == 2560 && g.n_expert < 512) draft_geometry.n_expert = 512;
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;
     if (!o.mtp.empty()) {
         if (o.spec < 2) {
