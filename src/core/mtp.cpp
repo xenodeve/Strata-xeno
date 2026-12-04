@@ -931,6 +931,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
                 fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                fa[t].n_embd = (int) N; fa[t].hc_lr = (int) g.hc_lr;
             }
             fused_gr_read_multi(fa, T, xn_, cs);
         }
@@ -1054,6 +1055,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                fa[t].n_embd = (int) N; fa[t].hc_lr = (int) g.hc_lr;
             }
             fused_gr_read_multi(fa, T, xn_, cs);
         }
@@ -1173,6 +1175,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].w_inject = nullptr;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = dummy_inj_; fa[t].mixed = sample_ + t * N;
+                fa[t].n_embd = (int) N; fa[t].hc_lr = (int) g.hc_lr;
             }
             fused_gr_read_multi(fa, T, xn_, cs);
         } else if (head_mix_multi_on) {
@@ -1184,6 +1187,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N;
+                fa[t].n_embd = (int) N; fa[t].hc_lr = (int) g.hc_lr;
             }
             fused_gr_read_multi(fa, T, xn_, cs);
         } else {

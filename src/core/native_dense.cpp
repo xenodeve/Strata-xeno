@@ -222,11 +222,33 @@ bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     // fallback.
     if (name == "blk.1.ple_key.weight")
         return include_ple_key && (tensor.type == 42 || tensor.type == 18 || tensor.type == 23 || tensor.type == 8);
-    static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
+    static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".attn_qkv_gate.weight", ".ssm_out.weight",
         ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
         ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight"};
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
     return false;
+}
+int64_t main_layers_from_gguf(const strata::GgufFile& gguf) {
+    const auto* bc = gguf.get("qwen4exp.block_count");
+    if (!bc || bc->u == 0) return -1;
+    int64_t n = (int64_t) bc->u;
+    const auto* nextn = gguf.get("qwen4exp.nextn_predict_layers");
+    if (nextn && nextn->u > 0 && n > (int64_t) nextn->u && (n % 4) == ((int64_t) nextn->u % 4))
+        n -= (int64_t) nextn->u;
+    return n;
+}
+bool is_mtp_layer(const std::string& name, int64_t main_layers) {
+    if (main_layers <= 0 || name.rfind("blk.", 0) != 0) return false;
+    const long l = std::strtol(name.c_str() + 4, nullptr, 10);
+    return l >= main_layers;
+}
+bool split_qkv_gate_names(const std::string& name, std::string& qkv_name, std::string& gate_name) {
+    static const std::string kSuf = ".attn_qkv_gate.weight";
+    if (!name.ends_with(kSuf)) return false;
+    const std::string prefix = name.substr(0, name.size() - kSuf.size());
+    qkv_name = prefix + ".attn_qkv.weight";
+    gate_name = prefix + ".attn_gate.weight";
+    return true;
 }
 struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
 using DevicePtr = std::unique_ptr<void, DeviceFree>;
@@ -242,12 +264,23 @@ struct Pending {
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
                                std::set<std::string>& out, std::string& err) {
     try {
+        int64_t main_layers = -1;
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
-            for (const auto& tensor : gguf.tensors())
+            if (main_layers < 0) main_layers = main_layers_from_gguf(gguf);
+            for (const auto& tensor : gguf.tensors()) {
+                if (is_mtp_layer(tensor.name, main_layers)) continue;
                 if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
-                    tensor.shape.size() == 2)
-                    out.insert(tensor.name);
+                    tensor.shape.size() == 2) {
+                    std::string qkv_name, gate_name;
+                    if (split_qkv_gate_names(tensor.name, qkv_name, gate_name)) {
+                        out.insert(qkv_name);
+                        out.insert(gate_name);
+                    } else {
+                        out.insert(tensor.name);
+                    }
+                }
+            }
         }
         return true;
     } catch (const std::exception& error) {
@@ -267,22 +300,42 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
     try {
         std::set<std::string> seen;
         uint64_t total = 0;
+        int64_t main_layers = -1;
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
+            if (main_layers < 0) main_layers = main_layers_from_gguf(gguf);
             for (const auto& tensor : gguf.tensors()) {
-                if (!eligible(tensor, include_ple_key)) continue;
+                if (!eligible(tensor, include_ple_key) || is_mtp_layer(tensor.name, main_layers)) continue;
                 if (tensor.name.rfind("blk.", 0) == 0) {
                     const long l = std::strtol(tensor.name.c_str() + 4, nullptr, 10);
                     if (l < lb || l >= le) continue;
                 }
                 if (!seen.insert(tensor.name).second) continue;
+                if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
+                std::string qkv_name, gate_name;
+                if (split_qkv_gate_names(tensor.name, qkv_name, gate_name)) {
+                    auto fq = table.table_.find(qkv_name), fg = table.table_.find(gate_name);
+                    if (fq == table.table_.end() || fg == table.table_.end()) {
+                        err = "native dense: tensor absent from canonical table: " + tensor.name;
+                        return false;
+                    }
+                    const auto &rq = fq->second, &rg = fg->second;
+                    if (!rq.quantized() || !rg.quantized() || tensor.shape.size() != 2 ||
+                        tensor.shape[0] != (uint64_t) rq.ne0 || tensor.shape[0] != (uint64_t) rg.ne0 ||
+                        tensor.shape[1] != (uint64_t) (rq.ne1 + rg.ne1)) {
+                        err = "native dense: incompatible fused matrix " + tensor.name;
+                        return false;
+                    }
+                    total += alloc_bytes(strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) rq.ne0, (int) rq.ne1));
+                    total += alloc_bytes(strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) rg.ne0, (int) rg.ne1));
+                    continue;
+                }
                 auto found = table.table_.find(tensor.name);
                 if (found == table.table_.end()) {
                     err = "native dense: tensor absent from canonical table: " + tensor.name;
                     return false;
                 }
                 const auto& ref = found->second;
-                if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
                 if (!ref.quantized() || tensor.shape.size() != 2 ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
@@ -347,8 +400,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
+        int64_t main_layers = -1;
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
+            if (main_layers < 0) main_layers = main_layers_from_gguf(gguf);
             const auto* count = gguf.get("split.count");
             const auto* number = gguf.get("split.no");
             const auto* tensors = gguf.get("split.tensors.count");
@@ -409,11 +464,64 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::kernels::native_mmvq_supported(tensor.type))
                     strata::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
             }
+            auto upload_one = [&](const std::string& tname, WeightRef& ref, int ttype, const void* src_ptr, uint64_t bytes) -> bool {
+                void* allocation = nullptr;
+                auto status = cudaMalloc(&allocation, bytes);
+                DevicePtr data(allocation);
+                if (status == cudaSuccess)
+                    status = cudaMemcpy(data.get(), src_ptr, bytes, cudaMemcpyHostToDevice);
+                if (status != cudaSuccess) {
+                    err = "native dense upload " + tname + ": " + cudaGetErrorString(status); return false;
+                }
+                max_in = (std::max)(max_in, (int) ref.ne0);
+                total += bytes;
+                allocated += alloc_bytes(bytes);
+                DevicePtr packed;
+                if (ttype == 8 && tname != "blk.1.ple_key.weight" &&
+                    strata::kernels::native_q8_0_packed_enabled() &&
+                    strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1)) {
+                    std::vector<uint8_t> host(bytes);
+                    strata::kernels::native_q8_0_pack_host(src_ptr, host.data(), (int) ref.ne0, (int) ref.ne1);
+                    void* packed_allocation = nullptr;
+                    auto packed_status = cudaMalloc(&packed_allocation, bytes);
+                    packed.reset(packed_allocation);
+                    if (packed_status == cudaSuccess)
+                        packed_status = cudaMemcpy(packed.get(), host.data(), bytes, cudaMemcpyHostToDevice);
+                    if (packed_status != cudaSuccess) {
+                        err = "native dense packed upload " + tname + ": " + cudaGetErrorString(packed_status);
+                        return false;
+                    }
+                }
+                pending.push_back(Pending{&ref, ttype, bytes, std::move(data), std::move(packed)});
+                return true;
+            };
             for (const auto& tensor : gguf.tensors()) {
-                if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
+                if (!eligible(tensor, include_ple_key) || outside(tensor.name) || is_mtp_layer(tensor.name, main_layers)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!seen.insert(tensor.name).second) {
                     err = "native dense: duplicate tensor " + tensor.name; return false;
+                }
+                if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
+                std::string qkv_name, gate_name;
+                if (split_qkv_gate_names(tensor.name, qkv_name, gate_name)) {
+                    auto fq = table.table_.find(qkv_name), fg = table.table_.find(gate_name);
+                    if (fq == table.table_.end() || fg == table.table_.end()) {
+                        err = "native dense: tensor absent from canonical table: " + tensor.name; return false;
+                    }
+                    auto &rq = fq->second, &rg = fg->second;
+                    if (rq.native_data || rg.native_data) { err = "native dense: override already attached"; return false; }
+                    if (!rq.quantized() || !rg.quantized() || tensor.shape.size() != 2 ||
+                        tensor.shape[0] != (uint64_t) rq.ne0 || tensor.shape[0] != (uint64_t) rg.ne0 ||
+                        tensor.shape[1] != (uint64_t) (rq.ne1 + rg.ne1)) {
+                        err = "native dense: incompatible fused matrix " + tensor.name; return false;
+                    }
+                    const auto bq = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) rq.ne0, (int) rq.ne1);
+                    const auto bg = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) rg.ne0, (int) rg.ne1);
+                    const uint8_t* base = (const uint8_t*) gguf.tensor_data(tensor);
+                    if (!upload_one(qkv_name, rq, (int) tensor.type, base, bq) ||
+                        !upload_one(gate_name, rg, (int) tensor.type, base + bq, bg))
+                        return false;
+                    continue;
                 }
                 auto found = table.table_.find(tensor.name);
                 if (found == table.table_.end()) {
@@ -421,7 +529,6 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
-                if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
                 // #326: the pack keeps an unquantized (--compat-bf16) key, which the PLE reads from the arena
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
                 if (!ref.quantized() || tensor.shape.size() != 2 ||
@@ -443,38 +550,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     ++req_count;
                     req_saved += strata::kernels::native_mmvq_weight_bytes(8, (int) ref.ne0, (int) ref.ne1) - bytes;
                 }
-                void* allocation = nullptr;
-                auto status = cudaMalloc(&allocation, bytes);
-                DevicePtr data(allocation);
-                if (status == cudaSuccess)
-                    status = cudaMemcpy(data.get(), requantize ? (const void*) requant.data() : gguf.tensor_data(tensor), bytes,
-                                        cudaMemcpyHostToDevice);
-                if (status != cudaSuccess) {
-                    err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
-                }
-                max_in = (std::max)(max_in, (int) ref.ne0);
-                total += bytes;
-                allocated += alloc_bytes(bytes);
-                // STRATA_Q8_PACKED=1: a second, packed copy of an eligible Q8_0 matrix for the decode MMVQ (the GGUF
-                // copy stays: the prompt path's GEMMs read it).
-                DevicePtr packed;
-                if (type == 8 && tensor.name != "blk.1.ple_key.weight" &&   // the PLE has its own kernel
-                    strata::kernels::native_q8_0_packed_enabled() &&
-                    strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1)) {
-                    std::vector<uint8_t> host(bytes);
-                    strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), host.data(), (int) ref.ne0,
-                                                           (int) ref.ne1);
-                    void* packed_allocation = nullptr;
-                    auto packed_status = cudaMalloc(&packed_allocation, bytes);
-                    packed.reset(packed_allocation);
-                    if (packed_status == cudaSuccess)
-                        packed_status = cudaMemcpy(packed.get(), host.data(), bytes, cudaMemcpyHostToDevice);
-                    if (packed_status != cudaSuccess) {
-                        err = "native dense packed upload " + tensor.name + ": " + cudaGetErrorString(packed_status);
-                        return false;
-                    }
-                }
-                pending.push_back(Pending{&ref, type, bytes, std::move(data), std::move(packed)});
+                if (!upload_one(tensor.name, ref, type,
+                                requantize ? (const void*) requant.data() : gguf.tensor_data(tensor), bytes))
+                    return false;
             }
             if (hc_q8_env())
                 for (const auto& tensor : gguf.tensors()) {

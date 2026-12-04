@@ -709,6 +709,13 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     };
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
+    if (const MetaValue* nextn_v = f.get(p + "nextn_predict_layers"); nextn_v && nextn_v->is_num() && nextn_v->u > 0) {
+        g.n_mtp_layers = (int64_t) nextn_v->u;
+        if (g.n_layers == 40 + g.n_mtp_layers) g.n_layers -= g.n_mtp_layers;
+    }
+    if (g.n_embd == 2048 && f.get(p + "hyper_connection.low_rank") == nullptr) g.hc_lr = 256;
+    g.n_ff_shexp = g.n_ff;
+    g.ple_head_dim = g.n_embd / 16;
 
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
@@ -784,7 +791,20 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
 /// compiled for.  Only the expert count and the experts per token are free (the router and the expert paths
 /// take them at run time); the vocabulary is free because the head and the embedding take their tensors' shapes.
 inline std::string geometry_unsupported(const core::ModelGeometry& g) {
-    const core::ModelGeometry& c = core::kCompiledGeometry;
+    core::ModelGeometry c = core::kCompiledGeometry;
+    if (g.n_embd == 2048) {
+        // Qwen4-35B-A3B (40L / 2048 / 16H / 32V / 256 hc_lr / 512 n_ff)
+        c.n_layers = 40;
+        c.n_embd = 2048;
+        c.ssm_v_heads = 32;
+        c.ssm_value_dim = 4096;
+        c.ssm_conv_channels = 8192;
+        c.n_head = 16;
+        c.hc_lr = 256;
+        c.n_ff = 512;
+        c.n_ff_shexp = 512;
+        c.ple_head_dim = 128;
+    }
     struct Pin {
         const char* key;
         int64_t core::ModelGeometry::*field;

@@ -940,6 +940,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             if ((int) i < ftasks_gu_) {
                 const int64_t g0 = fgu_rows_ * (int64_t) i / ftasks_gu_, g1 = fgu_rows_ * (int64_t) (i + 1) / ftasks_gu_;
                 native_rows(5, g0, g1);
+                const int64_t n_ff = nfmt_->n_ff;
                 if (g1 > g0)
                     for (int e = (int) (g0 / nfmt_->n_ff); e <= (int) ((g1 - 1) / nfmt_->n_ff); ++e)
                         if (gu_left_[e].fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -949,6 +950,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             } else {
                 const int64_t j = (int64_t) i - ftasks_gu_;
                 const int64_t g0 = fd_rows_ * j / ftasks_d_, g1 = fd_rows_ * (j + 1) / ftasks_d_;
+                const int64_t n_embd = nfmt_->n_embd;
                 if (g1 > g0)
                     for (int e = (int) (g0 / nfmt_->n_embd); e <= (int) ((g1 - 1) / nfmt_->n_embd); ++e) wait_quantized(e);
                 native_rows(6, g0, g1);
@@ -1057,7 +1059,7 @@ void ExpertPool::wait_quantized(int e) {
 void ExpertPool::native_quant(int e) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     for (int t = 0; t < mjobs_[e].nt; ++t)
-        if (q2_native_kernels(nfmt_->d_type)) act_quant_any(sb.ff[t], FF, sb.a2[t]);
+        if (q2_native_kernels(nfmt_->d_type)) act_quant_any(sb.ff[t], (int) nfmt_->n_ff, sb.a2[t]);
         else native_quant_h(*nfmt_, sb.ff[t], sb.hq[t]);
 }
 

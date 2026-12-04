@@ -65,6 +65,8 @@ struct PleFormatInfo {
     uint32_t row_bytes;        ///< bytes of one 160-value row in the file
     bool needs_scale;          ///< the table has one scale in the GGUF metadata (`strata.ple.scale`): F8_E4M3 and NVFP4
     void (*dequant)(const uint8_t* row, float scale, float* out160);
+    uint32_t (*row_bytes_for)(int head_dim);
+    void (*dequant_n)(const uint8_t* row, float scale, float* out, int head_dim);
 };
 
 /// Every format, in the order of `PleFormat`; `ple_format_count()` entries.
@@ -94,6 +96,8 @@ struct PleConsts {
     uint64_t offset[PLE_N_HEADS];
 };
 PleConsts ple_artifact_consts();
+/// Read PLE hash constants from a GGUF metadata shard (falls back to ple_artifact_consts() if absent).
+bool ple_consts_from_gguf_path(const std::string& gguf_path, PleConsts& out);
 
 /// `mixed_n = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])` in uint64.
 ///
@@ -211,6 +215,8 @@ public:
     /// True when `PleIoOptions::lock` was asked for and the OS lock succeeded (false: pages only pre-touched).
     bool locked() const;
     uint64_t rows() const;
+    int head_dim() const;
+    int embd_dim() const;
     /// "IQ4_NL" or "F8_E4M3" (a GGUF from tools/ple_fp8_pack.py: type I8, strata.ple.format = f8_e4m3).
     const char* format() const;
 

@@ -2199,11 +2199,225 @@ int g_gr_fast = -1;
 #endif
 void fused_gr_set_fast(int on) { g_gr_fast = on; }
 
+namespace {
+// Clean specialized kernels for Qwen4-35B-A3B geometry (N=2048, HC=4, D=8192, LR=256).
+constexpr int N35 = 2048, D35 = N35 * HC, LR35 = 256;
+constexpr int DOWN_BLOCKS35 = LR35 / WARPS;    // 32
+constexpr int UP_BLOCKS35 = N35 / UP_COLS;     // 64
+constexpr int UPM_BLOCKS35 = N35 / UPM_COLS;   // 128
+
+__global__ void __launch_bounds__(THREADS) gr_down_kernel_35b(FusedGrArgs a) {
+    __shared__ __align__(16) float xn[D35];
+    __shared__ float part[WARPS][HC];
+    __shared__ float s_rs[HC];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    float gw[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) gw[c] = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
+    float ss[HC] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = t * 4; i < D35; i += THREADS * 4) {
+        const int c = i / N35, d = i - c * N35;
+        float4 r = *reinterpret_cast<const float4*>(a.R + i);
+        if (a.apply) {
+            const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + d);
+            r.x = fmaf(b.x, gw[c], r.x); r.y = fmaf(b.y, gw[c], r.y);
+            r.z = fmaf(b.z, gw[c], r.z); r.w = fmaf(b.w, gw[c], r.w);
+        }
+        const float4 g = *reinterpret_cast<const float4*>(a.w_norm + i);
+        float sq = r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) if (cc == c) ss[cc] += sq;
+        *reinterpret_cast<float4*>(xn + i) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+    }
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const float v = warp_sum(ss[c]);
+        if (lane == 0) part[warp][c] = v;
+    }
+    __syncthreads();
+    if (t < HC) {
+        float s = 0.0f;
+        for (int w = 0; w < WARPS; ++w) s += part[w][t];
+        s_rs[t] = rsqrtf(s / (float) N35 + a.eps);
+        if (blockIdx.x == 0) a.rs[t] = s_rs[t];
+    }
+    __syncthreads();
+    for (int i = t; i < D35; i += THREADS) xn[i] *= s_rs[i / N35];
+    __syncthreads();
+    const bool inject_block = blockIdx.x == DOWN_BLOCKS35;
+    const int row = inject_block ? warp : blockIdx.x * WARPS + warp;
+    if (inject_block && (a.w_inject == nullptr || warp >= HC)) return;
+    const uint16_t* wrow = (inject_block ? a.w_inject : a.w_down) + (size_t) row * D35;
+    const uint4* w4 = reinterpret_cast<const uint4*>(wrow);
+    float acc = 0.0f;
+#pragma unroll 4
+    for (int j = lane; j < D35 / 8; j += 32) acc += dot8(__ldg(w4 + j), xn + j * 8);
+    acc = warp_sum(acc);
+    if (lane != 0) return;
+    if (inject_block) a.inject_out[row] = acc;
+    else {
+        const float x = acc / (float) HC;
+        a.lo[row] = x / (1.0f + __expf(-x));
+    }
+}
+
+__global__ void __launch_bounds__(THREADS) gr_up_kernel_35b(FusedGrArgs a) {
+    __shared__ __align__(16) float lo[LR35];
+    __shared__ float g[HC][UP_COLS];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int d0 = blockIdx.x * UP_COLS;
+    for (int k = t; k < LR35; k += THREADS) lo[k] = a.lo[k];
+    __syncthreads();
+    for (int r = warp; r < HC * UP_COLS; r += WARPS) {
+        const int c = r / UP_COLS, dd = r - c * UP_COLS, i = c * N35 + d0 + dd;
+        const uint4* w4 = reinterpret_cast<const uint4*>(a.w_up + (size_t) i * LR35);
+        float acc = dot8(__ldg(w4 + lane), lo + lane * 8);
+        acc = warp_sum(acc);
+        if (lane == 0) {
+            float rv = a.R[i];
+            if (a.apply) {
+                rv = fmaf(a.bo_prev[d0 + dd], 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC), rv);
+                a.R_out[i] = rv;
+            }
+            const float x = rv * a.w_norm[i] * a.rs[c];
+            g[c][dd] = x * sigmoidf_(acc);
+        }
+    }
+    __syncthreads();
+    if (t < UP_COLS) {
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) s += g[c][t];
+        a.mixed[d0 + t] = s / (float) HC;
+    }
+}
+
+__global__ void __launch_bounds__(THREADS) gr_norm_multi_kernel_35b(GrMulti m) {
+    __shared__ float part[WARPS][HC];
+    __shared__ float s_rs[HC];
+    const int tok = blockIdx.x;
+    const FusedGrArgs& a = m.a[tok];
+    float* xn_out = m.xn + (size_t) tok * D35;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    float gw[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) gw[c] = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
+    float ss[HC] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = t * 4; i < D35; i += THREADS * 4) {
+        const int c = i / N35, d = i - c * N35;
+        float4 r = *reinterpret_cast<const float4*>(a.R + i);
+        if (a.apply) {
+            const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + d);
+            r.x = fmaf(b.x, gw[c], r.x); r.y = fmaf(b.y, gw[c], r.y);
+            r.z = fmaf(b.z, gw[c], r.z); r.w = fmaf(b.w, gw[c], r.w);
+        }
+        const float4 g = *reinterpret_cast<const float4*>(a.w_norm + i);
+        float sq = r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) if (cc == c) ss[cc] += sq;
+        *reinterpret_cast<float4*>(xn_out + i) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+    }
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const float v = warp_sum(ss[c]);
+        if (lane == 0) part[warp][c] = v;
+    }
+    __syncthreads();
+    if (t < HC) {
+        float s = 0.0f;
+        for (int w = 0; w < WARPS; ++w) s += part[w][t];
+        s_rs[t] = rsqrtf(s / (float) N35 + a.eps);
+        a.rs[t] = s_rs[t];
+    }
+    __syncthreads();
+    for (int i = t; i < D35; i += THREADS) xn_out[i] *= s_rs[i / N35];
+}
+
+__global__ void __launch_bounds__(THREADS) gr_down_multi_kernel_35b(GrMulti m) {
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const bool inject_block = blockIdx.x == DOWN_BLOCKS35;
+    const int row = inject_block ? warp : blockIdx.x * WARPS + warp;
+    if (inject_block && (m.a[0].w_inject == nullptr || warp >= HC)) return;
+    const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) row * D35;
+    const uint4* w4 = reinterpret_cast<const uint4*>(wrow);
+    float acc[kFusedGrMaxT] = {};
+    for (int j = lane; j < D35 / 8; j += 32) {
+        const auto wf = unpack8(__ldg(w4 + j));
+        for (int tok = 0; tok < m.T; ++tok)
+            acc[tok] += dot8u_ptr(wf, m.xn + (size_t) tok * D35 + j * 8);
+    }
+    for (int tok = 0; tok < m.T; ++tok) {
+        const float v = warp_sum(acc[tok]);
+        if (lane == 0) {
+            if (inject_block) m.a[tok].inject_out[row] = v;
+            else {
+                const float x = v / (float) HC;
+                m.a[tok].lo[row] = x / (1.0f + __expf(-x));
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(THREADS) gr_up_multi_kernel_35b(GrMulti m) {
+    __shared__ __align__(16) float lo[kFusedGrMaxT][LR35];
+    __shared__ float g[kFusedGrMaxT][HC][UPM_COLS];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int d0 = blockIdx.x * UPM_COLS;
+    for (int tok = 0; tok < m.T; ++tok)
+        for (int k = t; k < LR35; k += THREADS) lo[tok][k] = m.a[tok].lo[k];
+    __syncthreads();
+    for (int r = warp; r < HC * UPM_COLS; r += WARPS) {
+        const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N35 + d0 + dd;
+        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR35);
+        const auto wf = unpack8(__ldg(w4 + lane));
+        for (int tok = 0; tok < m.T; ++tok) {
+            float acc = warp_sum(dot8u_ptr(wf, lo[tok] + lane * 8));
+            if (lane == 0) {
+                const FusedGrArgs& a = m.a[tok];
+                float rv = a.R[i];
+                if (a.apply) {
+                    rv = fmaf(a.bo_prev[d0 + dd], 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC), rv);
+                    a.R_out[i] = rv;
+                }
+                const float x = rv * a.w_norm[i] * a.rs[c];
+                g[tok][c][dd] = x * sigmoidf_(acc);
+            }
+        }
+    }
+    __syncthreads();
+    for (int idx = t; idx < m.T * UPM_COLS; idx += THREADS) {
+        const int tok = idx / UPM_COLS, dd = idx - tok * UPM_COLS;
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) s += g[tok][c][dd];
+        m.a[tok].mixed[d0 + dd] = s / (float) HC;
+    }
+}
+}  // namespace
+
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0) {
     if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments\n");
         std::exit(1);
+    }
+    if (a[0].n_embd == N35 && a[0].hc_lr == LR35) {
+        GrMulti m;
+        m.xn = xn_scratch;
+        m.T = n_tok;
+        for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
+        cudaStream_t st = (cudaStream_t) stream;
+        gr_norm_multi_kernel_35b<<<n_tok, THREADS, 0, st>>>(m);
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
+        gr_down_multi_kernel_35b<<<DOWN_BLOCKS35 + 1, THREADS, 0, st>>>(m);
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
+        gr_up_multi_kernel_35b<<<UPM_BLOCKS35, THREADS, 0, st>>>(m);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "fused_gr_read_multi(35b): %s\n", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return false;   // caller quantizes mixed with native_quantize_q8_1
     }
     GrMulti m;
     for (int t = 0; t < n_tok; ++t) {
@@ -2371,7 +2585,7 @@ void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks
 }
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {
-    return n_embd == N && hc == HC && hc_lr == LR;
+    return hc == HC && ((n_embd == N && hc_lr == LR) || (n_embd == N35 && hc_lr == LR35));
 }
 
 void fused_gr_read(const FusedGrArgs& a, void* stream) {
@@ -2382,7 +2596,10 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         std::exit(1);
     }
     cudaStream_t st = (cudaStream_t) stream;
-    if (a.s_down != nullptr) {   // STRATA_HC_REQ8
+    if (a.n_embd == N35 && a.hc_lr == LR35) {
+        gr_down_kernel_35b<<<DOWN_BLOCKS35 + 1, THREADS, 0, st>>>(a);
+        gr_up_kernel_35b<<<UP_BLOCKS35, THREADS, 0, st>>>(a);
+    } else if (a.s_down != nullptr) {   // STRATA_HC_REQ8
         gr_down_kernel<true><<<DOWN_BLOCKS + 1, THREADS, 0, st>>>(a);
         gr_up_kernel<true><<<UP_BLOCKS, THREADS, 0, st>>>(a);
     } else {

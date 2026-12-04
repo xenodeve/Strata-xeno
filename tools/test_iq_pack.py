@@ -644,6 +644,36 @@ class NativeExpertsV5Tests(unittest.TestCase):
             self.assertFalse((out / "native_experts.txt").exists())
             self.assertFalse((out / "hadamard.txt").exists())
 
+    def test_skips_embedded_mtp_block_when_nextn_present(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            source = root / "qwen4_35b.gguf"
+            writer = GGUFWriter(source, "qwen4exp")
+            writer.add_uint32("qwen4exp.block_count", 41)
+            writer.add_uint32("qwen4exp.nextn_predict_layers", 1)
+            values = np.linspace(-1, 1, 256, dtype=np.float32).reshape(2, 128)
+            writer.add_tensor("blk.0.attn_qkv.weight", quants.quantize(values, Q.Q8_0), raw_dtype=Q.Q8_0)
+            writer.add_tensor("blk.39.attn_qkv.weight", quants.quantize(values, Q.Q8_0), raw_dtype=Q.Q8_0)
+            writer.add_tensor("blk.40.attn_qkv.weight", quants.quantize(values, Q.Q8_0), raw_dtype=Q.Q8_0)
+            writer.add_tensor("blk.40.ffn_gate_exps.weight", quants.quantize(values, Q.Q8_0), raw_dtype=Q.Q8_0)
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+
+            model = iq_pack.Model(source)
+            self.assertEqual(iq_pack.main_layer_count(model), 40)
+            self.assertFalse(iq_pack.is_mtp_block("blk.0.attn_qkv.weight", 40))
+            self.assertFalse(iq_pack.is_mtp_block("blk.39.attn_qkv.weight", 40))
+            self.assertTrue(iq_pack.is_mtp_block("blk.40.attn_qkv.weight", 40))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(iq_pack.index_standalone(source, root, model, True), 0)
+            _, rows = iq_pack.read_index(root / "index.txt")
+            self.assertIn("blk.0.attn_qkv.weight", rows)
+            self.assertIn("blk.39.attn_qkv.weight", rows)
+            self.assertNotIn("blk.40.attn_qkv.weight", rows)
+            self.assertNotIn("blk.40.ffn_gate_exps.weight", rows)
+
 
 if __name__ == "__main__":
     unittest.main()

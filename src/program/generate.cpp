@@ -4453,9 +4453,45 @@ int main(int argc, char** argv) {
     // Plan v0.3 P6: where the experts live.  A native pack (tools/iq_pack.py: the IQ2_XS / IQ3_XXS files) keeps
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
+    auto read_gguf_geometry = [](const strata::GgufFile& mf, strata::core::ModelGeometry& geom, int64_t& k_out) {
+        if (const strata::MetaValue* v = mf.get("qwen4exp.block_count")) {
+            int64_t bc = (int64_t) v->u;
+            const strata::MetaValue* vn = mf.get("qwen4exp.nextn_predict_layers");
+            const int64_t nextn = vn ? (int64_t) vn->u : 0;
+            if (nextn > 0 && bc > nextn && (bc % 4) == (nextn % 4)) bc -= nextn;
+            geom.n_layers = bc;
+        }
+        if (const strata::MetaValue* v = mf.get("qwen4exp.embedding_length")) geom.n_embd = (int64_t) v->u;
+        if (const strata::MetaValue* v = mf.get("qwen4exp.full_attention_interval")) geom.qsa_interval = (int64_t) v->u;
+        if (const strata::MetaValue* v = mf.get("qwen4exp.ssm.state_size")) geom.ssm_state_size = (int64_t) v->u;
+        if (const strata::MetaValue* v = mf.get("qwen4exp.ssm.group_count")) geom.ssm_k_heads = (int64_t) v->u;
+        if (const strata::MetaValue* v = mf.get("qwen4exp.ssm.time_step_rank")) geom.ssm_v_heads = (int64_t) v->u;
+        if (const strata::MetaValue* v = mf.get("qwen4exp.ssm.conv_kernel")) geom.ssm_d_conv = (int64_t) v->u;
+        if (const strata::MetaValue* v = mf.get("qwen4exp.ssm.inner_size")) geom.ssm_value_dim = (int64_t) v->u;
+        else geom.ssm_value_dim = geom.ssm_state_size * geom.ssm_v_heads;
+        geom.ssm_conv_channels = 2 * geom.ssm_state_size * geom.ssm_k_heads + geom.ssm_value_dim;
+        if (const strata::MetaValue* v = mf.get("qwen4exp.attention.head_count")) geom.n_head = (int64_t) v->u;
+        if (const strata::MetaValue* v = mf.get("qwen4exp.attention.head_count_kv")) geom.n_head_kv = (int64_t) v->u;
+        if (const strata::MetaValue* v = mf.get("qwen4exp.attention.key_length")) geom.head_dim = (int64_t) v->u;
+        if (const strata::MetaValue* v = mf.get("qwen4exp.attention.indexer.head_count")) geom.idx_q_heads = (int64_t) v->u;
+        if (const strata::MetaValue* v = mf.get("qwen4exp.attention.indexer.key_length")) geom.idx_key_dim = (int64_t) v->u;
+        if (const strata::MetaValue* v = mf.get("qwen4exp.hyper_connection.count")) geom.hc = (int64_t) v->u;
+        if (const strata::MetaValue* v = mf.get("qwen4exp.hyper_connection.low_rank")) geom.hc_lr = (int64_t) v->u;
+        if (const strata::MetaValue* v = mf.get("qwen4exp.expert_count")) geom.n_expert = (int64_t) v->u;
+        if (const strata::MetaValue* v = mf.get("qwen4exp.expert_used_count")) k_out = (int64_t) v->u;
+        if (const strata::MetaValue* v = mf.get("qwen4exp.expert_feed_forward_length")) geom.n_ff = (int64_t) v->u;
+        if (const strata::MetaValue* v = mf.get("qwen4exp.embedding_length_per_layer_input")) geom.ple_head_dim = (int64_t) v->u;
+    };
     {
-        const strata::core::ModelGeometry g0;
-        if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
+        strata::core::ModelGeometry g0;
+        int64_t k0 = 10;
+        if (!o.native_preset.empty() && !o.native_shards.empty()) {
+            try {
+                strata::GgufFile mf(o.native_shards.front());
+                read_gguf_geometry(mf, g0, k0);
+            } catch (...) {}
+        }
+        if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err, g0.n_embd, g0.n_ff)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -5246,7 +5282,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = strata::kernels::ple_artifact_consts();
+        ss.ple.w.n_embd = (int) g.n_embd;
+        if (o.native_shards.empty() || !strata::kernels::ple_consts_from_gguf_path(o.native_shards.front(), ss.ple.consts))
+            ss.ple.consts = strata::kernels::ple_artifact_consts();
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;

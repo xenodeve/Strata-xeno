@@ -1,5 +1,6 @@
 // #41: the Dm frontier's host planner and its two kernels (see include/strata/prefill/frontier.hpp).
 #include "strata/prefill/frontier.hpp"
+#include "strata/prefill/kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -8,13 +9,10 @@
 
 namespace strata::prefill {
 namespace {
-constexpr int64_t N = 2560;   // n_embd
-constexpr int KMAX = 10;      // the routed sum's K (moe_routed_sum's fmaf chain)
-
 // one block column range of one token's run of ranks: s starts at 0 for rank 0, else at the running sum
 __global__ void frontier_commit_kernel(const int32_t* __restrict__ groups, const int32_t* __restrict__ plan,
                                        const float* __restrict__ g, const float* __restrict__ pool,
-                                       const float* __restrict__ w, float* __restrict__ acc) {
+                                       const float* __restrict__ w, float* __restrict__ acc, int64_t N, int K) {
     const int32_t* gr = groups + 4 * (int64_t) blockIdx.x;
     const int64_t t = gr[0];
     const int k0 = gr[1], n = gr[2];
@@ -25,12 +23,12 @@ __global__ void frontier_commit_kernel(const int32_t* __restrict__ groups, const
     for (int j = 0; j < n; ++j) {
         const int32_t r = src[j];
         const float* row = r >= 0 ? g + (int64_t) r * N : pool + (int64_t) (-1 - r) * N;
-        s = fmaf(w[t * KMAX + k0 + j], row[d], s);
+        s = fmaf(w[t * K + k0 + j], row[d], s);
     }
     acc[t * N + d] = s;
 }
 __global__ void frontier_copy_kernel(const int32_t* __restrict__ copies, const float* __restrict__ g,
-                                     float* __restrict__ pool) {
+                                     float* __restrict__ pool, int64_t N) {
     const int32_t* c = copies + 2 * (int64_t) blockIdx.x;
     const int64_t d = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
     if (d >= N) return;
@@ -40,7 +38,7 @@ __global__ void frontier_copy_kernel(const int32_t* __restrict__ copies, const f
 
 bool plan_frontier(const int32_t* slot, int64_t T, int64_t K, const std::vector<std::pair<int64_t, int64_t>>& subs,
                    int32_t pool_cap, FrontierPlan& plan, std::string& err) {
-    if (K != KMAX) { err = "frontier: K must be 10"; return false; }
+    if (K <= 0 || K > 32) { err = "frontier: K out of range"; return false; }
     const int64_t R = T * K;
     std::vector<int32_t> tk_of_row((size_t) R, -1);
     for (int64_t i = 0; i < R; ++i) {
@@ -126,13 +124,14 @@ bool plan_frontier(const int32_t* slot, int64_t T, int64_t K, const std::vector<
 void frontier_run(const FrontierPlan& plan, size_t sub, const int32_t* dplan, const float* g, float* pool, const float* w,
                   float* acc, void* stream) {
     const FrontierPlan::Sub& sb = plan.subs[sub];
-    const unsigned cols = (unsigned) ((N + 255) / 256);
+    const auto& G = prefill_geom();
+    const unsigned cols = (unsigned) ((G.N + 255) / 256);
     if (sb.n_groups > 0)
         frontier_commit_kernel<<<dim3((unsigned) sb.n_groups, cols), 256, 0, (cudaStream_t) stream>>>(
-            dplan + sb.groups, dplan, g, pool, w, acc);
+            dplan + sb.groups, dplan, g, pool, w, acc, G.N, (int) G.K);
     if (sb.n_copies > 0)
         frontier_copy_kernel<<<dim3((unsigned) sb.n_copies, cols), 256, 0, (cudaStream_t) stream>>>(dplan + sb.copies, g,
-                                                                                                      pool);
+                                                                                                      pool, G.N);
 }
 
 }  // namespace strata::prefill

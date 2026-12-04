@@ -54,6 +54,9 @@ struct ModelGeometry {
     int64_t n_expert_used = 10;     ///< expert_used_count
     int64_t n_ff = 640;             ///< expert_feed_forward_length (= expert_shared_feed_forward_length)
 
+    // PLE (per-layer n-gram embedding, 16 heads * ple_head_dim == n_embd)
+    int64_t ple_head_dim = 160;
+
     // appended for the model families (Qwen3.6 = qwen35moe); the defaults keep Flash-Next's values
     int64_t n_ff_shexp = 640;       ///< the shared expert's FFN width (qwen4exp: equal to n_ff, read_geometry checks)
     ModelFamily family = ModelFamily::Qwen4Exp;
