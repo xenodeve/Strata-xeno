@@ -56,6 +56,7 @@ class ChatTemplate:
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
+        self.levels = tuple(level for level, prompt in self._levels() if prompt is not None)
         self.caps = self._detect_caps()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
@@ -68,29 +69,43 @@ class ChatTemplate:
                                                       and not _text_of(m.get("content")).strip()
                                                       and not _has_image(m.get("content")) and not m.get("tool_calls")
                                                       and not m.get("_carried"))]
+        if kwargs.get("reasoning_effort"):
+            kwargs["reasoning_effort"] = self.level(kwargs["reasoning_effort"])
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
+
+    def _probe(self, **kwargs) -> str | None:
+        """A one-line chat's prompt, or None when the template refuses these settings (raise_exception)."""
+        try:
+            return self.template.render(messages=[{"role": "user", "content": "hi"}], tools=None,
+                                        add_generation_prompt=True, **kwargs)
+        except Exception:  # noqa: BLE001 - a level the template refuses is one it does not offer
+            return None
+
+    def _levels(self) -> list[tuple[str, str | None]]:
+        """Each thinking level and its prompt; none for a template that knows no effort."""
+        if "reasoning_effort" not in self.source or self._probe() is None:
+            return []
+        return [(level, self._probe(reasoning_effort=level)) for level in LEVELS]
+
+    def level(self, asked: str) -> str:
+        """The level this template takes for `asked` (#350): itself, else the next one up, else the highest there is."""
+        if asked in self.levels or asked not in LEVELS or not self.levels:
+            return asked
+        above = [level for level in self.levels if LEVELS.index(level) > LEVELS.index(asked)]
+        return above[0] if above else self.levels[-1]
 
     def efforts(self) -> dict:
         """The thinking levels this template accepts, found by rendering a one-line chat at each: {"levels": [...] (a level
         another one renders the same as, like "high" for "xhigh", is left out), "default": the level a request with none
         gets, "off": whether enable_thinking=false changes the prompt}.  A template that knows no effort gives no levels."""
-        chat = [{"role": "user", "content": "hi"}]
-
-        def rendered(**kw):
-            try:
-                return self.render(chat, **kw)
-            except Exception:  # noqa: BLE001 - a level the template refuses (raise_exception) is one it does not offer
-                return None
-
-        base = rendered()
-        if base is None or "reasoning_effort" not in self.source:
+        got = [(lvl, r) for lvl, r in self._levels() if r is not None]
+        if not got:
             return {"levels": [], "default": None, "off": False}
-        got = [(lvl, rendered(reasoning_effort=lvl)) for lvl in ("low", "medium", "high", "xhigh")]
-        got = [(lvl, r) for lvl, r in got if r is not None]
+        base = self._probe()
         kept = [(lvl, r) for i, (lvl, r) in enumerate(got) if all(r != later for _, later in got[i + 1:])]
         default = next((lvl for lvl, r in kept if r == base), None)
-        off = "enable_thinking" in self.source and rendered(enable_thinking=False) not in (None, base)
+        off = "enable_thinking" in self.source and self._probe(enable_thinking=False) not in (None, base)
         return {"levels": [lvl for lvl, _ in kept], "default": default, "off": off}
 
     def _detect_caps(self) -> dict[str, bool]:
@@ -157,10 +172,12 @@ def _text_of(content) -> str:
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
 
-# Thinking levels.  The model's template knows low, medium and xhigh (its default; "high" means xhigh), and
-# enable_thinking=false for none.  Clients spell these many ways; everything maps onto those four.
+# Thinking levels, lowest first, and enable_thinking=false for none.  Clients spell these many ways; everything maps onto
+# these.  A template need not know them all: Flash-Next's renders high as xhigh, Qwen4's refuses medium
+# (ChatTemplate.level picks the one it takes).
+LEVELS = ("low", "medium", "high", "xhigh")
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
-          "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
+          "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
 
 def effort_kwargs(value) -> dict:
@@ -171,7 +188,7 @@ def effort_kwargs(value) -> dict:
         return {"enable_thinking": False}
     key = str(value).strip().lower()
     if key not in EFFORT:
-        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
+        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium, high or xhigh")
     level = EFFORT[key]
     return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
 
@@ -182,7 +199,7 @@ def budget_effort(tokens) -> dict:
         n = int(tokens)
     except (TypeError, ValueError):
         return {}
-    return {"reasoning_effort": "low" if n < 2048 else "medium" if n < 8192 else "xhigh"}
+    return {"reasoning_effort": "low" if n < 2048 else "medium" if n < 8192 else "high"}
 
 
 def _has_image(content) -> bool:

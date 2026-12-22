@@ -4320,12 +4320,17 @@ class Service:
             return max(1, room)             # --fit-max-tokens: a shorter completion beats a 400
         return max_new
 
+    def _effort(self, kwargs):
+        """The request's effort as the template takes it (#350)."""
+        effort = kwargs.get("reasoning_effort")
+        return self.template.level(effort) if effort and hasattr(self.template, "level") else effort
+
     def render_prompt(self, messages, tools, kwargs) -> str:
         """The template rendered.  #458: with `effort_end`, a request with a non-default effort (low, medium or no
         thinking) is rendered as a default one up to the answer - the same prompt start, so the conversation cache
         keeps it - and its effort follows in a short system turn right before the answer (thinking off: the template's
         empty thinking block).  The engine (--tail-role-token) checkpoints in front of that turn."""
-        effort = kwargs.get("reasoning_effort")
+        effort = self._effort(kwargs)
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
             return self.template.render(messages, tools=tools, **kwargs)
@@ -4613,7 +4618,7 @@ class Service:
         def head_ids(msgs):
             """The ids the rendered `msgs` start with (a message's trailing marker cut at PREFIX_END when it is there)."""
             marked, marked_tools, changed = mark_think_literals(msgs, tools, self.literals)
-            effort = kwargs.get("reasoning_effort")
+            effort = self._effort(kwargs)
             off = kwargs.get("enable_thinking") is False        # render_prompt's rule for #458's effort_end
             kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
                   if self.effort_end and (off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
