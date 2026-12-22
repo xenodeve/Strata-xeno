@@ -22,7 +22,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
+from serve.frontend import (ChatTemplate, anthropic_to_messages, literal_tags, mark_think_literals,  # noqa: E402
+                            openai_to_messages, unmark_think_literals)
 from serve.server import (CTX_SLACK, ByteTokenizer, EngineDied, GpuBusy, MockEngine, PP_DONE_TAIL, Service,  # noqa: E402
                           StrataEngine, api_key_of, engine_args, key_matches, layer_split_value, prompt_progress,
                           prompt_tokens_seen,
@@ -5800,6 +5801,55 @@ class EffortLevelsTests(unittest.TestCase):
         t = self.template("{% set e = reasoning_effort|default('high') %}{% if e not in ('low', 'high') %}"
                           "{{ raise_exception('no') }}{% endif %}{{ e }}:{{ messages[0].content }}")
         self.assertEqual(t.efforts(), {"levels": ["low", "high"], "default": "high", "off": False})
+
+    # Qwen4's rule (#350): high is its own level, xhigh another, and medium is refused
+    QWEN4 = ("{% set e = reasoning_effort|default(none) %}{% if e is not none and e not in ('xhigh', 'high', 'low', 'off') %}"
+             "{{ raise_exception('Unexpected reasoning effort ' ~ e) }}{% endif %}"
+             "{% if enable_thinking is defined and not enable_thinking %}{% set e = 'off' %}{% endif %}"
+             "effort={{ e or 'high' }} {{ messages[0].content }}")
+
+    def prompts(self, template, effort):
+        """The prompt each API spelling of `effort` gives."""
+        chat = [{"role": "user", "content": "hi"}]
+        for convert, req in ((openai_to_messages, {"reasoning_effort": effort}),
+                             (openai_to_messages, {"reasoning": {"effort": effort}}),
+                             (openai_to_messages, {"chat_template_kwargs": {"reasoning_effort": effort}}),
+                             (anthropic_to_messages, {"output_config": {"effort": effort}})):
+            messages, tools, kwargs = convert({"messages": chat, **req})
+            yield template.render(messages, tools, **kwargs)
+
+    def test_high_stays_high_where_the_template_has_it(self):
+        t = self.template(self.QWEN4)
+        self.assertEqual(t.efforts(), {"levels": ["low", "high", "xhigh"], "default": "high", "off": True})
+        for asked, given in (("low", "low"), ("high", "high"), ("xhigh", "xhigh"), ("max", "xhigh"), ("none", "off")):
+            for prompt in self.prompts(t, asked):
+                with self.subTest(asked=asked):
+                    self.assertEqual(prompt, f"effort={given} hi")
+
+    def test_the_effort_at_the_end_names_the_level_the_model_gets(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, self.template(self.QWEN4))
+        svc.effort_end = True
+        chat = [{"role": "user", "content": "hi"}]
+        self.assertEqual(svc.render_prompt(chat, None, {"reasoning_effort": "medium"}), "effort=high hi")
+
+    def test_a_large_thinking_budget_is_high(self):
+        messages, tools, kwargs = anthropic_to_messages({"messages": [{"role": "user", "content": "hi"}],
+                                                         "thinking": {"type": "enabled", "budget_tokens": 16000}})
+        self.assertEqual(self.template(self.QWEN4).render(messages, tools, **kwargs), "effort=high hi")
+
+    def test_a_level_the_template_refuses_becomes_the_next_one_up(self):
+        for prompt in self.prompts(self.template(self.QWEN4), "medium"):
+            self.assertEqual(prompt, "effort=high hi")
+        low_only = self.template("{% if reasoning_effort|default('low') != 'low' %}{{ raise_exception('no') }}{% endif %}ok")
+        for prompt in self.prompts(low_only, "xhigh"):      # nothing above it: the highest there is
+            self.assertEqual(prompt, "ok")
+
+    def test_the_shipped_template_still_reads_high_as_xhigh(self):
+        t = ChatTemplate(ROOT / "serve/chat_template.jinja")
+        for prompt in self.prompts(t, "high"):
+            self.assertIn("Reasoning effort is set to xhigh.", prompt)
+            self.assertEqual(prompt, next(self.prompts(t, "xhigh")))
 
     def test_metrics_lists_them_for_the_client(self):
         tok = ByteTokenizer()
