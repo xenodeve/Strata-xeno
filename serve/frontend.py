@@ -57,6 +57,7 @@ class ChatTemplate:
         self.source = Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
+        self.think_break = self._detect_think_break()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
@@ -92,6 +93,17 @@ class ChatTemplate:
         default = next((lvl for lvl, r in kept if r == base), None)
         off = "enable_thinking" in self.source and rendered(enable_thinking=False) not in (None, base)
         return {"levels": [lvl for lvl, _ in kept], "default": default, "off": off}
+
+    def _detect_think_break(self) -> bool:
+        """#356: whether a turn has a line break between `</think>` and the answer, as the model learnt to write it.
+        True (the parser's rule before #356) when the template does not show a past turn's thinking."""
+        user = {"role": "user", "content": "strata_user"}
+        turn = {"role": "assistant", "reasoning_content": "strata_reasoning", "content": "strata_answer"}
+        try:
+            text = self.render([user, turn], add_generation_prompt=False)
+        except Exception:                           # noqa: BLE001 - a probe never stops the server
+            return True
+        return "strata_reasoning</think>strata_answer" not in text
 
     def _detect_caps(self) -> dict[str, bool]:
         """llama.cpp's capability names, checked at load time against this template and Strata's tool-call format.
@@ -892,8 +904,10 @@ class OutputParser:
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False):
+                 recover: bool = False, think_break: bool = True):
         self.state = "reasoning" if thinking else "content"
+        # think_break: the template writes a line break after `</think>` (ChatTemplate.think_break)
+        self.think_break = think_break
         self.buf = ""
         self.lead = False
         self.schemas = {t.get("name"): t for t in tools or []}
@@ -1022,14 +1036,30 @@ class OutputParser:
         """#537: the `</think>` at self.buf[i] is the model quoting the tag while it thinks, not the end of the
         thinking: written right after a quote or backtick and followed by anything but a line break, as in `</think>`
         or "</think>...".  The end of the thinking is followed by a line break.  None while the character after the
-        tag has not arrived."""
+        tag has not arrived.  #356: a template without that line break (Qwen4's) says nothing by its absence, so there
+        only a quote mark that opens a quote makes it one."""
         before = self.buf[i - 1] if i else self.line[-1:]
         if before not in ('"', "'", "`"):
             return False
+        if not self.think_break:
+            return self._quote_opens((self.line + self.buf[:i]).rsplit("\n", 1)[-1])
         after = self.buf[i + len(THINK_END):]
         if not after:
             return None
         return after[0] not in "\r\n"
+
+    @staticmethod
+    def _quote_opens(line: str) -> bool:
+        """The quote mark (or run of backticks) that ends `line` opens a quote: nothing, a space or an opening bracket
+        comes before it, and no earlier one on the line is still open.  A code fence's ``` never does."""
+        mark = line[-1]
+        run = len(line) - len(line.rstrip(mark)) if mark == "`" else 1
+        before = line[:-run][-1:]
+        if run > 2 or (before and not before.isspace() and before not in "([{=:,"):
+            return False
+        # an apostrophe inside a word is not a quote mark
+        marks = {"`": r"`+", '"': r'"', "'": r"(?<!\w)'|'(?!\w)"}[mark]
+        return len(re.findall(marks, line)) % 2 == 1
 
     def _release(self, deliver: bool) -> list[Event]:
         """Settle the calls waiting in self.pending: events for real calls, or all of it back as reasoning text."""

@@ -4735,7 +4735,8 @@ class Service:
                 print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
                       f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
-        parser = OutputParser(thinking=thinking, tools=tools, stream_tools=True, recover=self.tool_call_recovery)
+        parser = OutputParser(thinking=thinking, tools=tools, stream_tools=True, recover=self.tool_call_recovery,
+                              think_break=getattr(self.template, "think_break", True))
         guard = LoopGuard()
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         carry = (sampling or {}).get("_carry")         # #200: this request settles its conversation

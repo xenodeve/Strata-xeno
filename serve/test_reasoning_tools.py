@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import unittest
 import unittest.mock
 import urllib.request
@@ -150,6 +151,62 @@ class QuotedThinkEnd(unittest.TestCase):
             evs = run('say "</think>', width)
             self.assertEqual(joined(evs, "reasoning"), 'say "')
             self.assertEqual(joined(evs, "content"), "")
+
+
+class ThinkEndWithoutALineBreak(unittest.TestCase):
+    """#356: Qwen4's template writes the answer right after `</think>`, so a thought that ends with a quote or a backtick
+    still ends there; only a tag inside an open quote is one the model quotes."""
+
+    def parse(self, text, width):
+        p = OutputParser(thinking=True, tools=TOOLS, think_break=False)
+        evs = []
+        for i in range(0, len(text), width):
+            evs += p.feed(text[i:i + width])
+        return evs + p.finish()
+
+    def test_a_thought_that_ends_with_a_quote_ends_the_thinking(self):
+        for thought in ('He said "milk."', "Run `ls`", "it is 'x'", "don't touch 'x'", 'Read `a.txt` and "b.txt"', 'find "foo "',
+                        'It says "one\ntwo."', 'the name is ""', "```\nls\n```"):
+            for width in (1, 7, 100_000):
+                with self.subTest(thought=thought, width=width):
+                    evs = self.parse(thought + "</think>Done.", width)
+                    self.assertEqual((joined(evs, "reasoning"), joined(evs, "content")), (thought, "Done."))
+                    evs = self.parse(thought + '</think>"Done."', width)
+                    self.assertEqual(joined(evs, "content"), '"Done."')
+                    evs = self.parse(thought + "</think>" + CALL, width)
+                    self.assertEqual([e.kind for e in evs if e.kind != "reasoning"], ["tool_call"])
+                    self.assertEqual(joined(evs, "reasoning"), thought)
+
+    def test_a_quoted_tag_stays_reasoning(self):
+        for quote in ("in rcall, `</think>` could arrive", 'it returns "</think>\\n\\n2", no call', "split on '</think>' first",
+                      'text = ("</think>\\n\\nnow")', "`</think>` is the tag"):
+            for width in (1, 7, 100_000):
+                with self.subTest(quote=quote, width=width):
+                    evs = self.parse("plan\n" + quote + "\nok</think>answer", width)
+                    self.assertEqual((joined(evs, "reasoning"), joined(evs, "content")), ("plan\n" + quote + "\nok", "answer"))
+
+    def test_the_server_reads_it_from_the_template(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "t.jinja"
+            path.write_text("{% for m in messages %}<|im_start|>{{ m.role }}\n{% if m.role == 'assistant' %}<think>"
+                            "{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}<|im_end|>\n{% endfor %}"
+                            "<|im_start|>assistant\n<think>", encoding="utf-8")
+            joined_up = ChatTemplate(path)
+        for template, script in ((joined_up, 'He said "milk."</think>Done.'),
+                                 (ChatTemplate(ROOT / "serve/chat_template.jinja"), 'He said "milk."</think>\n\nDone.')):
+            tok = ByteTokenizer()
+            httpd = serve(Service(MockEngine(tok, script, max_context=CTX), tok, template), port=0)
+            try:
+                req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
+                                             data=json.dumps({"messages": [{"role": "user", "content": "hi"}],
+                                                              "max_tokens": 100}).encode(),
+                                             headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    message = json.loads(r.read())["choices"][0]["message"]
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+            self.assertEqual((message["reasoning_content"], message["content"]), ('He said "milk."', "Done."))
 
 
 class OverHttp(unittest.TestCase):
