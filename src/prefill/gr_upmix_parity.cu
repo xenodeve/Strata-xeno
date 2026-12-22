@@ -227,6 +227,21 @@ int main(int argc, char** argv) {
     int fails = 0;
     uint32_t seed = 101;
     for (const int64_t T : {1, 7, 16, 31, 32, 33, 48, 63, 64, 65, 96, 126, 127, 128, 129, 600, 1000, 2048, 4099, 8192, 32768}) fails += check(gm, st, gated, T, seed++);
+    {   // #351: the kernel is built for 2560 x 320; it must leave another model (Qwen4-35B-A3B) to the default pair
+        const strata::prefill::PrefillGeom flash = strata::prefill::prefill_geom();
+        strata::prefill::PrefillGeom qwen4 = flash;
+        qwen4.N = 2048;
+        qwen4.D = 4 * 2048;
+        qwen4.LR = 256;
+        strata::prefill::set_prefill_geom(qwen4);
+        Inputs in(128, seed++);
+        Outputs out(128);
+        const bool ran = strata::prefill::gr_upmix(in.d_lo16, in.d_wu, in.d_R, in.d_rs, in.d_w, out.mixed, out.bf, out.h, 128, st);
+        cudaStreamSynchronize(st);
+        strata::prefill::set_prefill_geom(flash);
+        std::printf("%s n_embd 2048: gr_upmix %s\n", ran ? "FAIL" : "ok  ", ran ? "ran with 2560-wide sizes" : "refused");
+        fails += ran;
+    }
     if (do_bench) {
         std::printf("--bench: the hyper-connection read's up projection + mix (medians of 20 alternating runs)\n");
         for (const int64_t T : {2048, 8192, 32768}) bench(gm, st, gated, T);
