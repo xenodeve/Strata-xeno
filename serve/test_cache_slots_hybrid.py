@@ -38,6 +38,25 @@ class Hybrid(unittest.TestCase):
             prev, conv = conv, conv + toks(20 + k, 2000)
             self.assertEqual(slots.choose(conv), (0, len(prev), "continues"))
 
+    def test_a_short_conversation_stays_in_its_slot(self):
+        """#362: the slot's whole last prompt is a conversation going on, however short; a shared template start is not."""
+        slots = HybridCacheSlots(4)
+        first = toks(1, 100) + toks(10, 230)
+        self.assertEqual(slots.choose(first), (0, None, "free"))
+        self.assertEqual(slots.choose(first + toks(20, 1700)), (0, None, "continues"))
+        self.assertEqual(slots.choose(toks(1, 100) + toks(11, 50))[::2], (1, "free"))
+
+    def test_a_short_conversation_whose_reply_header_changed_stays_in_its_slot(self):
+        """#362: a template may write the open thinking of the prompt differently in the history (one token)."""
+        slots = HybridCacheSlots(4)
+        first = toks(1, 100) + toks(10, 230)
+        slots.choose(first + toks(30, 1))
+        self.assertEqual(slots.choose(first + toks(20, 1700))[0], 0)
+        slots.record(1, first + toks(31, 1))                    # a pinned slot: only an exact continuation
+        self.assertEqual(slots.choose(toks(2, 9))[0], 2)
+        self.assertEqual(slots.choose(first + toks(31, 1) + toks(40, 9))[0], 1)
+        self.assertNotEqual(slots.choose(first + toks(41, 9))[0], 1)
+
     def test_another_agents_classifier_joins_the_shared_instruction_head(self):
         """Different agents' classifier prompts share the 28-31K instructions and differ in a few thousand tokens of
         transcript: reusing the head is worth more than the transcript it overwrites."""
