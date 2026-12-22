@@ -63,6 +63,7 @@ from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthro
                             tool_choice_of, unmark_think_literals)
 from serve.loop_guard import LoopGuard
 from serve import reasoning_carry
+from serve.reply_tokens import ReplyTokens
 from serve import cjk_guard, forced_opening, gguf_info, think_budget  # noqa: E402  (xeno #49 S4, S7 follow-up, S3)
 from serve import app_settings, strata_tools  # noqa: E402  (#339: the app's settings writers; Strata's own docs and settings for the chat)
 from serve.timing_line import report as timing_report  # noqa: E402  (xeno #49 S5)
@@ -3390,6 +3391,7 @@ class Service:
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.reasoning_carry = "off"                     # #200: the config's reasoning_carry (off / history / resume)
         self.carry = reasoning_carry.Carry()             # #200: the latest reply cut while still thinking
+        self.reply_tokens = ReplyTokens(tokenizer)       # #360: the ids the model wrote, for the next prompt
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
         self.anthropic_think_unasked = True               # #278: "anthropic_thinking": "on_request" -> False
         self.tool_call_recovery = False                   # opt-in: tool calls in forms next to the template's
@@ -4435,9 +4437,16 @@ class Service:
             if k != len(encoded):
                 raise ValueError("the prompt and its images do not match")
             ids = out
+        plain = ids
+        ids = self.reply_tokens.respell(ids)             # #360: the last replies as the model wrote them
         if count_only:                       # count only (POST /v1/messages/count_tokens): no room check
             return ids, kwargs.get("enable_thinking", True) is not False, None
-        max_new = self._fit(ids, 0 if max_new is None else max_new)
+        try:
+            fit = self._fit(ids, 0 if max_new is None else max_new)
+        except ValueError:                               # the model's split can be the longer one
+            ids = plain
+            fit = self._fit(ids, 0 if max_new is None else max_new)
+        max_new = fit
         if images:
             # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
             # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
@@ -4629,8 +4638,8 @@ class Service:
                 text = text[:cut]
             if changed:
                 text, plain = unmark_think_literals(text, self.literals)
-                return self.tok.encode(text, parse_special=True, plain=plain)
-            return self.tok.encode(text, parse_special=True)
+                return self.reply_tokens.respell(self.tok.encode(text, parse_special=True, plain=plain))     # as `ids`
+            return self.reply_tokens.respell(self.tok.encode(text, parse_special=True))
 
         if "tokens" in spec:
             n = spec["tokens"]
@@ -5032,6 +5041,7 @@ class Service:
                                 raise
                         finally:
                             timeline.complete("engine request", t_engine, timeline.now_us(), len(ids), n)
+                            self.reply_tokens.remember(ids, raw_ids)
                 except GeneratorExit:                   # the client disconnected mid-stream
                     finish = "disconnect"
                     raise
