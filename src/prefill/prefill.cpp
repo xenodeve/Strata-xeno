@@ -3206,7 +3206,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     }();
     const bool ple_batch = ple_on && ple_batch_env && strata::kernels::ple_native_postops_enabled() &&
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
-                           m.region_bytes / ((uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
+                           m.region_bytes / ple_batch_bytes(ss.ple.w, false) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
     auto ple_gather = [&m, &ss, tokens, n, prev0, C](int64_t c0, int buf, std::string& e) -> bool {
         const int64_t T = std::min(C, n - c0);
@@ -3845,35 +3845,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 pt.mark(kPfPle, cs);
                 const auto tp = Clock::now();
                 const strata::kernels::PleWeights& pw = ss.ple.w;
-                constexpr int64_t HD = strata::kernels::NG_HC_DIM;
-                const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2(m.f16_io) ? 4 : 2) + 4096;
+                const uint64_t per_token = ple_batch_bytes(pw, bf16x2(m.f16_io));
                 const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
                 for (int64_t s0 = 0; s0 < T; s0 += SB) {
                     const int64_t nb = std::min(SB, T - s0);
-                    uint8_t* q = m.region;
-                    auto carve_f = [&](size_t n) { float* p = (float*) q; q += (n * 4 + 255) & ~(size_t) 255; return p; };
-                    float* key = carve_f((size_t) nb * HD);
-                    float* qn = carve_f((size_t) nb * HD);
-                    float* gated = carve_f((size_t) nb * HD);
-                    float* val = carve_f((size_t) nb * N);
-                    float* gate = carve_f((size_t) nb * 4);
-                    uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
-                    uint16_t* e16_lo = bf16x2(m.f16_io) ? (uint16_t*) carve_f((size_t) nb * N / 2) : nullptr;
-                    const float* emb = m.ple_emb + s0 * N;
-                    if (pw.key_bf16 != nullptr) {
-                        to_bf16(emb, e16, nb * N, m.cs, e16_lo);
-                        m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
-                        if (e16_lo) m.gemm.bf16(e16_lo, pw.key_bf16, key, nb, HD, N, 0, 1.0f);
-                    } else {
-                        to_f16(emb, e16, nb * N, m.cs);
-                        m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
-                        to_bf16(emb, e16, nb * N, m.cs, e16_lo);
-                    }
-                    m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
-                    if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
                     try {
-                        strata::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
-                                                                  gate, (int) nb, m.cs);
+                        ple_batch_run(m.gemm, m.ple_emb + s0 * N, m.R + s0 * D, ss.ple.hist, pw, m.region, nb,
+                                      bf16x2(m.f16_io), m.cs);
                     } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
                 }
                 stats_.ms_ple += ms_since(tp);
@@ -5571,6 +5549,42 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                          (long long) p->stats_.experts_resident, (long long) p->stats_.experts_streamed);
     }
     return true;
+}
+
+/// The width of one token's projected PLE key.
+static int64_t ple_key_width(const strata::kernels::PleWeights& w) {
+    return (int64_t) strata::kernels::NG_HC * w.n_embd;
+}
+
+uint64_t ple_batch_bytes(const strata::kernels::PleWeights& w, bool two_part) {
+    const int64_t N = w.n_embd, HD = ple_key_width(w);
+    return (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (two_part ? 4 : 2) + 4096;
+}
+
+void ple_batch_run(Gemm& gemm, const float* emb, float* hidden, float* history, const strata::kernels::PleWeights& w,
+                   uint8_t* region, int64_t nb, bool two_part, void* stream) {
+    const int64_t N = w.n_embd, HD = ple_key_width(w);
+    uint8_t* q = region;
+    auto carve_f = [&](size_t n) { float* p = (float*) q; q += (n * 4 + 255) & ~(size_t) 255; return p; };
+    float* key = carve_f((size_t) nb * HD);
+    float* qn = carve_f((size_t) nb * HD);
+    float* gated = carve_f((size_t) nb * HD);
+    float* val = carve_f((size_t) nb * N);
+    float* gate = carve_f((size_t) nb * 4);
+    uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
+    uint16_t* e16_lo = two_part ? (uint16_t*) carve_f((size_t) nb * N / 2) : nullptr;
+    if (w.key_bf16 != nullptr) {
+        to_bf16(emb, e16, nb * N, stream, e16_lo);
+        gemm.bf16(e16, w.key_bf16, key, nb, HD, N);
+        if (e16_lo) gemm.bf16(e16_lo, w.key_bf16, key, nb, HD, N, 0, 1.0f);
+    } else {
+        to_f16(emb, e16, nb * N, stream);
+        gemm.native(e16, w.key_native_type, w.key_native_data, key, nb, HD, N);
+        to_bf16(emb, e16, nb * N, stream, e16_lo);
+    }
+    gemm.bf16(e16, w.value_bf16, val, nb, N, N);
+    if (e16_lo) gemm.bf16(e16_lo, w.value_bf16, val, nb, N, N, 0, 1.0f);
+    strata::kernels::native_ple_postops_batch(key, hidden, val, history, w, qn, gated, gate, (int) nb, stream);
 }
 
 }  // namespace strata::prefill
