@@ -76,6 +76,8 @@ struct PleWeights {
     /// running its own GEMVs
     const float* pre_key = nullptr;
     const float* pre_value = nullptr;
+    /// Runtime embedding width (2560 for 125B, 2048 for Qwen4-35B-A3B).
+    int n_embd = 2560;
 };
 
 /// Everything the block produces, in the order `ple_layer_xcheck`'s oracle writes it.  Any pointer may be
@@ -120,7 +122,7 @@ void ple_block_projected(const float* projected_key, const float* projected_valu
 /// normalized[c] at row NG_HIST-1. One thread owns each channel, making the in-place shift well-defined.
 /// hist and normalized must be nonnull, disjoint device regions of NG_HIST*NG_HC_DIM and NG_HC_DIM floats.
 /// Async on stream, allocation-free and capture-safe. Throws on null or overlapping regions.
-void ple_history_advance(float* hist, const float* normalized, void* stream);
+void ple_history_advance(float* hist, const float* normalized, void* stream, int n_embd = 2560);
 
 /// Whether the CUDA path is available.  The host hash and the table read work without it; the block does not.
 bool ple_block_available();

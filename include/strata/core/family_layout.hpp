@@ -65,12 +65,18 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
         g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
     } else {
+        num("nextn_predict_layers", g.n_mtp_layers);
         num("hyper_connection.count", g.hc);
         num("hyper_connection.low_rank", g.hc_lr);
+        if (g.n_embd == 2048 && meta.get(p + "hyper_connection.low_rank") == nullptr) g.hc_lr = 256;
         num("attention.indexer.head_count", g.idx_q_heads);
         num("attention.indexer.key_length", g.idx_key_dim);
     }
-    g.n_layers = block_count - g.n_mtp_layers;
+    if (g.n_ff != 640 && meta.get(p + "expert_shared_feed_forward_length") == nullptr) g.n_ff_shexp = g.n_ff;
+    g.ple_head_dim = g.n_embd / 16;
+    g.n_layers = (family == strata::ModelFamily::Qwen4Exp && block_count == 40 + g.n_mtp_layers)
+                     ? block_count - g.n_mtp_layers
+                     : (family == strata::ModelFamily::Qwen35Moe ? block_count - g.n_mtp_layers : block_count);
     g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
     if (const strata::MetaValue* v = meta.get("tokenizer.ggml.tokens"))
         if (v->type == strata::MetaType::ARRAY && v->count > 0) g.n_vocab = (int64_t) v->count;
@@ -97,7 +103,20 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
 /// defaults, Flash-Next's), as "<what> is <got>, this engine's kernels are built for <want>"; empty when none.
 /// n_expert and top-k are run-time sizes (the Coder ships 256 experts) and n_vocab is the embedding's business.
 inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
-    const ModelGeometry c;
+    ModelGeometry c;
+    if (g.family == strata::ModelFamily::Qwen4Exp && g.n_embd == 2048) {
+        c.n_layers = 40;
+        c.n_embd = 2048;
+        c.ssm_v_heads = 32;
+        c.ssm_value_dim = 4096;
+        c.ssm_conv_channels = 8192;
+        c.n_head = 16;
+        c.hc_lr = 256;
+        c.n_ff = 512;
+        c.n_ff_shexp = 512;
+        c.ple_head_dim = 128;
+        c.n_mtp_layers = g.n_mtp_layers <= 1 ? g.n_mtp_layers : 0;
+    }
     if (g.family != c.family)
         return std::string("the model is ") + strata::model_family_title(g.family) + ", this engine's kernels are built "
                "for " + strata::model_family_title(c.family);

@@ -12,7 +12,16 @@
 
 namespace strata::prefill {
 
-// ---- hyper-connection (n_embd 2560, hc 4, hc_lr 320)
+/// Active model geometry for batched prefill kernels (defaults to canonical 125B qwen4exp).
+struct PrefillGeom {
+    int64_t N = 2560, HC = 4, D = 10240, LR = 320, K = 10, NE = 512, FF = 640;
+    int64_t S = 128, HK = 16, HV = 48, C = 10240, ZV = 6144;
+    int64_t NH = 24, NKV = 2, HD = 256;
+};
+void set_prefill_geom(const PrefillGeom& g);
+const PrefillGeom& prefill_geom();
+
+// ---- hyper-connection (n_embd 2560/2048, hc 4, hc_lr 320/256)
 /// xn[t, c*2560 + d] = R[t,c,d] * rsqrt(mean_d R[t,c,:]^2 + eps) * w_norm[c*2560 + d]; also its BF16 image.
 /// `xn16_lo` (null: none) takes bf16(x - xn16): W.xn16 + W.xn16_lo is the product with ~16 mantissa bits of x.
 void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t* xn16, int64_t T, void* stream,

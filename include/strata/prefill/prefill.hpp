@@ -58,6 +58,17 @@ struct PrefillStats {
 namespace strata::core { class MtpDrafter; }
 namespace strata::prefill {
 
+class Gemm;
+
+/// Scratch bytes one token of `ple_batch_run` needs; `two_part`: STRATA_PREFILL_BF16X2's second activation image.
+uint64_t ple_batch_bytes(const strata::kernels::PleWeights& w, bool two_part);
+
+/// The PLE block at layer 1 for `nb` prompt tokens at once: `emb` nb x n_embd, `hidden` nb x (hc * n_embd) becomes the
+/// result, `history` is advanced past the tokens.  Every size comes from `w.n_embd`.  `region` holds at least
+/// nb * ple_batch_bytes() bytes.  The results are those of nb calls of ple_block, up to GEMM rounding.
+void ple_batch_run(Gemm& gemm, const float* emb, float* hidden, float* history, const strata::kernels::PleWeights& w,
+                   uint8_t* region, int64_t nb, bool two_part, void* stream);
+
 /// HIP: one tiny BF16 and one tiny FP16 product on a private handle, so the first prompt does not pay hipBLAS's one-time
 /// library loads (about 2.5 s on an R9700); once per device, later calls wait for the first and return.  Safe to call from a
 /// thread before the expert arena loads.  STRATA_PREFILL_WARM=0 makes it a no-op.  Nothing on CUDA / SYCL.

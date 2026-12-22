@@ -49,6 +49,9 @@ struct FusedGrArgs {
     /// 32 contiguous values here ([row][col / 32]).  w_inject stays bf16.
     const float* s_down = nullptr;
     const float* s_up = nullptr;
+    /// Runtime geometry (default 2560/320 for 125B; 2048/256 for Qwen4-35B-A3B).
+    int n_embd = 2560;
+    int hc_lr = 320;
 };
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);

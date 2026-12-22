@@ -817,6 +817,112 @@ int main(int argc, char** argv) {
         cudaFree(dR); cudaFree(dN); cudaFree(dD); cudaFree(dU); cudaFree(dJ); cudaFree(dM); cudaFree(dI);
     }
 
+    // ---- Qwen4-35B-A3B DIMENSIONS: n_embd=2048, hc=4, hc_lr=256 (fused_gr_read & fused_gr_read_multi).
+    {
+        const long long rn = 2048, rhc = 4, rlr = 256, rdim = rhc * rn;
+        const int n_tok = 4;
+        std::mt19937 rrng(35);
+        std::normal_distribution<float> rg(0.0f, 1.0f);
+        auto rbf16 = [&](size_t n, float sigma) {
+            std::vector<float> v(n);
+            for (auto& x : v) x = to_bf16(rg(rrng) * sigma);
+            return v;
+        };
+        std::vector<float> rR((size_t) (n_tok * rdim));
+        for (auto& x : rR) x = rg(rrng);
+        for (int t = 0; t < n_tok; ++t)
+            for (long long c = 0; c < rhc; ++c)
+                for (long long d = 0; d < rn; ++d)
+                    rR[(size_t) (t * rdim + c * rn + d)] *= std::pow(4.0f, (float) c);
+        std::vector<float> rnorm((size_t) rdim);
+        for (auto& x : rnorm) x = 1.0f + 0.1f * rg(rrng);
+        std::vector<float> rdown = rbf16((size_t) (rlr * rdim), 0.2f);
+        std::vector<float> rup = rbf16((size_t) (rdim * rlr), 0.2f);
+        std::vector<float> rinj = rbf16((size_t) (rhc * rdim), 0.05f);
+
+        std::vector<uint16_t> qd(rdown.size()), qu(rup.size()), qi(rinj.size());
+        for (size_t i = 0; i < rdown.size(); ++i) qd[i] = bf16_bits(rdown[i]);
+        for (size_t i = 0; i < rup.size(); ++i) qu[i] = bf16_bits(rup[i]);
+        for (size_t i = 0; i < rinj.size(); ++i) qi[i] = bf16_bits(rinj[i]);
+
+        float *dR = nullptr, *dN = nullptr, *dM = nullptr, *dI = nullptr;
+        float *dLo = nullptr, *dRs = nullptr, *dXn = nullptr;
+        uint16_t *dD = nullptr, *dU = nullptr, *dJ = nullptr;
+        check(cudaMalloc(&dR, rR.size() * 4), "35R");
+        check(cudaMalloc(&dN, rnorm.size() * 4), "35N");
+        check(cudaMalloc(&dD, qd.size() * 2), "35D");
+        check(cudaMalloc(&dU, qu.size() * 2), "35U");
+        check(cudaMalloc(&dJ, qi.size() * 2), "35J");
+        check(cudaMalloc(&dM, (size_t) (n_tok * rn) * 4), "35M");
+        check(cudaMalloc(&dI, (size_t) (n_tok * rhc) * 4), "35I");
+        check(cudaMalloc(&dLo, (size_t) (n_tok * rlr) * 4), "35Lo");
+        check(cudaMalloc(&dRs, (size_t) (n_tok * rhc) * 4), "35Rs");
+        check(cudaMalloc(&dXn, (size_t) (n_tok * rdim) * 4), "35Xn");
+        check(cudaMemcpy(dR, rR.data(), rR.size() * 4, cudaMemcpyHostToDevice), "c35R");
+        check(cudaMemcpy(dN, rnorm.data(), rnorm.size() * 4, cudaMemcpyHostToDevice), "c35N");
+        check(cudaMemcpy(dD, qd.data(), qd.size() * 2, cudaMemcpyHostToDevice), "c35D");
+        check(cudaMemcpy(dU, qu.data(), qu.size() * 2, cudaMemcpyHostToDevice), "c35U");
+        check(cudaMemcpy(dJ, qi.data(), qi.size() * 2, cudaMemcpyHostToDevice), "c35J");
+
+        strata::kernels::FusedGrArgs a[4]{};
+        for (int t = 0; t < n_tok; ++t) {
+            a[t].R = dR + (size_t) t * rdim;
+            a[t].R_out = dR + (size_t) t * rdim;
+            a[t].w_norm = dN;
+            a[t].w_down = dD;
+            a[t].w_up = dU;
+            a[t].w_inject = dJ;
+            a[t].eps = eps;
+            a[t].lo = dLo + (size_t) t * rlr;
+            a[t].rs = dRs + (size_t) t * rhc;
+            a[t].mixed = dM + (size_t) t * rn;
+            a[t].inject_out = dI + (size_t) t * rhc;
+            a[t].n_embd = (int) rn;
+            a[t].hc_lr = (int) rlr;
+        }
+        const bool sup = strata::kernels::fused_gr_supported(rn, rhc, rlr);
+        if (!sup) {
+            std::printf("\n  35B dims 2048/4/256 fused_gr_supported *** FAIL ***\n");
+            ++bad;
+        } else {
+            Opts precision;
+            precision.round_activation = false;
+            // Single-token fused_gr_read
+            strata::kernels::fused_gr_read(a[0], nullptr);
+            std::vector<float> gm((size_t) rn), gi((size_t) rhc), wm, wi;
+            check(cudaMemcpy(gm.data(), dM, gm.size() * 4, cudaMemcpyDeviceToHost), "c35gm");
+            check(cudaMemcpy(gi.data(), dI, gi.size() * 4, cudaMemcpyDeviceToHost), "c35gi");
+            std::vector<float> r0(rR.begin(), rR.begin() + (size_t) rdim);
+            reference(r0, rnorm, rdown, rup, rinj, eps, rn, rhc, rlr, precision, wm, wi);
+            const double rm = rel_diff(wm, gm), ri = rel_diff(wi, gi);
+            const bool ok1 = rm <= 1e-4 && ri <= 1e-4;
+            std::printf("\n  35B dims 2048/4/256 fused_gr_read %s (mixed %.3e, inject %.3e)\n",
+                        ok1 ? "pass" : "*** FAIL ***", rm, ri);
+            if (!ok1) ++bad;
+
+            // Multi-token fused_gr_read_multi
+            strata::kernels::fused_gr_read_multi(a, n_tok, dXn, nullptr);
+            std::vector<float> gmm((size_t) (n_tok * rn)), gim((size_t) (n_tok * rhc));
+            check(cudaMemcpy(gmm.data(), dM, gmm.size() * 4, cudaMemcpyDeviceToHost), "c35gmm");
+            check(cudaMemcpy(gim.data(), dI, gim.size() * 4, cudaMemcpyDeviceToHost), "c35gim");
+            double wrm = 0, wri = 0;
+            for (int t = 0; t < n_tok; ++t) {
+                std::vector<float> rt(rR.begin() + (size_t) (t * rdim), rR.begin() + (size_t) ((t + 1) * rdim));
+                reference(rt, rnorm, rdown, rup, rinj, eps, rn, rhc, rlr, precision, wm, wi);
+                std::vector<float> mt(gmm.begin() + (size_t) (t * rn), gmm.begin() + (size_t) ((t + 1) * rn));
+                std::vector<float> it(gim.begin() + (size_t) (t * rhc), gim.begin() + (size_t) ((t + 1) * rhc));
+                wrm = std::fmax(wrm, rel_diff(wm, mt));
+                wri = std::fmax(wri, rel_diff(wi, it));
+            }
+            const bool okm = wrm <= 1e-4 && wri <= 1e-4;
+            std::printf("  35B dims 2048/4/256 fused_gr_read_multi(%d) %s (mixed %.3e, inject %.3e)\n",
+                        n_tok, okm ? "pass" : "*** FAIL ***", wrm, wri);
+            if (!okm) ++bad;
+        }
+        cudaFree(dLo); cudaFree(dRs); cudaFree(dXn);
+        cudaFree(dR); cudaFree(dN); cudaFree(dD); cudaFree(dU); cudaFree(dJ); cudaFree(dM); cudaFree(dI);
+    }
+
     bad += scalar_activation_contract();
     std::printf("\ngr_read/gr_write: %d failures\n", bad);
     if (bad) return 1;
