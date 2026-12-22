@@ -2585,6 +2585,7 @@ struct CacheSlot {
     struct Shape { size_t ids, imgs, gdn, ple, tails, dead, block_pos; uint64_t used; };
     std::vector<Shape> shapes;
     uint64_t state_bytes = 0;
+    std::fpos_t state_at{};   // where the checkpoints start in the file, after the positional K/V
     // #145: the checkpoints' write to `file` after a park (slot_checkpoints on a std::async thread); waited for
     // (`written`) before anything touches the slot again.  Last, so its destructor - which waits - runs before the file's
     // and the vectors'.
@@ -2637,6 +2638,15 @@ bool slot_checkpoints(CacheSlot& slot, bool reading) {
         slot.running = ConvCheckpoint{};
         std::vector<ConvCheckpoint>().swap(slot.checks);
     }
+    return true;
+}
+
+/// A copy of one checkpoint of a parked slot (`index` in its `checks`); the slot stays parked as it was.
+bool slot_checkpoint_copy(CacheSlot& slot, size_t index, ConvCheckpoint& out) {
+    if (std::fsetpos(slot.file.get(), &slot.state_at) != 0 || !slot_checkpoints(slot, true)) return false;
+    out = std::move(slot.checks[index]);
+    slot.running = ConvCheckpoint{};
+    std::vector<ConvCheckpoint>().swap(slot.checks);
     return true;
 }
 
@@ -14750,6 +14760,7 @@ int main(int argc, char** argv) {
             if (req_slot != active_slot) {
                 const auto switch_start = Clock::now();
                 int64_t tl_out = 0;   // #321: the outgoing conversation's tokens, for the "slot switch" span
+                bool out_shares = false;   // #361: the outgoing conversation has a checkpoint this prompt starts with
                 // A cancelled request has usable checkpoints but no valid live state.
                 if (!live_ok && !checks.empty()) {
                     const auto& last = checks.back();
@@ -14781,7 +14792,8 @@ int main(int argc, char** argv) {
                     }
                     if (saved_ok) {
                         strata::timeline::Span sp("slot save kv", active_slot);
-                        saved_ok = slot_positional(saved,ss,g,mtp,false);
+                        saved_ok = slot_positional(saved,ss,g,mtp,false) &&
+                                   std::fgetpos(saved.file.get(), &saved.state_at) == 0;
                     }
                     if (!saved_ok) {
                         // a cache only: the engine goes on without it, as when the checkpoints' write fails below
@@ -14793,7 +14805,10 @@ int main(int argc, char** argv) {
                         saved.checks = std::move(checks);
                         saved.heads.clear();   // #321: the resume points' tokens stay in RAM (the payloads go to the file)
                         saved.heads.emplace_back(saved.running.ids, saved.running.imgs);
-                        for (const ConvCheckpoint& c : saved.checks) saved.heads.emplace_back(c.ids, c.imgs);
+                        for (const ConvCheckpoint& c : saved.checks) {
+                            saved.heads.emplace_back(c.ids, c.imgs);
+                            out_shares = out_shares || starts_with(c.ids, c.imgs);
+                        }
                         strata::timeline::complete("slot save", t_save, Clock::now(), active_slot, tl_out);
                         // #145: the checkpoints - host vectors already, nothing the next request overwrites - go to the
                         // file on a thread: their write was 127-497 ms of every switch (swap-t40k-run.txt).  Their RAM is
@@ -14872,6 +14887,44 @@ int main(int argc, char** argv) {
                     checks = std::move(incoming.checks); cvec_cached = incoming.cvec;
                     strata::timeline::Span drop_sp("slot drop", req_slot);   // its file closes (deleted) and RAM frees
                     incoming.drop();
+                } else if (o.prompt_cache > 0 && n > o.prompt_cache_root && !slot_ckpt_move_env() &&
+                           !conversations.enabled()) {
+                    // #361: a new conversation: another slot may hold its start (the system prompt and the tools every
+                    // chat of one client shares).  It resumes from a copy of that checkpoint, and the slot keeps its own
+                    // conversation.  The slot just left still has its cells in the session; a parked one is loaded whole,
+                    // which costs about 1/30 of reading as many tokens: worth it from 1/16 of the slot's length.
+                    int from = -1;
+                    size_t at = 0;
+                    int64_t shared = o.prompt_cache_root - 1;
+                    const bool cvec_now = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
+                    for (int t = 0; t < 4; ++t) {
+                        const int k = (active_slot + t) % 4;   // the outgoing slot first: it needs no load
+                        // the outgoing slot's checkpoints are still being written: waited for only when one is of use
+                        if (k == req_slot || (k == active_slot && !out_shares)) continue;
+                        if (!slots[k].written() || !slots[k].file || slots[k].cvec != cvec_now) continue;
+                        if (kvg.on && k != active_slot && slots[k].cells > kvg.cells) continue;   // no room to load it
+                        for (size_t i = 1; i < slots[k].heads.size(); ++i) {   // [0] is the running state
+                            const auto& h = slots[k].heads[i];
+                            const int64_t L = (int64_t) h.first.size();
+                            if (L > shared && (k == active_slot || L * 16 >= slots[k].cells) &&
+                                starts_with(h.first, h.second)) { from = k; at = i - 1; shared = L; }
+                        }
+                    }
+                    if (from >= 0) {
+                        strata::timeline::Span sp("slot shared start", from, shared);
+                        ConvCheckpoint start;
+                        if ((from == active_slot || slot_positional(slots[from],ss,g,mtp,true)) &&
+                            slot_checkpoint_copy(slots[from], at, start)) {
+                            checks.push_back(std::move(start));
+                            cvec_cached = slots[from].cvec;
+                            std::fprintf(stderr,"strata cache: slot %d starts from the %lld tokens it shares with slot %d\n",
+                                         req_slot,(long long) shared,from);
+                        } else {
+                            std::fprintf(stderr,"strata cache: slot %d: reading its shared start back failed; its "
+                                                "conversation will be read again\n",from);
+                            slots[from].drop();
+                        }
+                    }
                 }
                 std::fprintf(stderr,"strata cache: slot %d -> %d restored %lld tokens in %.0f ms\n",active_slot,req_slot,
                     (long long)live.size(),std::chrono::duration<double,std::milli>(Clock::now()-switch_start).count());
@@ -16301,20 +16354,16 @@ int main(int argc, char** argv) {
                         if (ids[(size_t) i + 1] == o.tail_role_token) turn_at = i;
                         break;
                     }
-            // A prompt read from token 0 also stops at its FIRST turn boundary: the end of the system prompt (with
-            // the tools), which every new chat of the same client shares.  That checkpoint becomes the chain's root,
+            // A prompt read from token 0 also stops where its leading system turns end: the system prompt and the
+            // tools, which every new chat of the same client shares.  That checkpoint becomes the chain's root,
             // which the retention policy pins (conv_cache.hpp), so the next new chat reads only what comes after it.
             // (PR #65, code-martin.)  Only for a system prompt of --prompt-cache-root tokens or more: a small one
             // is cheaper to read again than the extra part costs (~0.3 s).
             const int64_t last_turn = turn_at;   // ckpt=0 drops the split there, the root is still looked for before it
             if (!req_ckpt) turn_at = -1;
             int64_t root_at = -1;
-            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
-                for (int64_t i = 1; i < last_turn; ++i)
-                    if (ids[(size_t) i] == o.turn_token) {
-                        if (i >= o.prompt_cache_root) root_at = i;
-                        break;
-                    }
+            if (o.prompt_cache > 0 && (read_from == 0 || resumed_from0))
+                root_at = strata::program::root_checkpoint_boundary(ids, last_turn, o.turn_token, o.prompt_cache_root);
             // xeno #49 S7 follow-up: where this prompt left its family's last one (the server's ckpt_at).  A
             // transcript that grows inside one message (Claude Code's classifier) has no turn start between the root
             // and its end, so without this every classifier request read its whole transcript again.

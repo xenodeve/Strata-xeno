@@ -29,5 +29,29 @@ int main() {
         message_checkpoint_boundary(ids, 0, 33000, token, 8192, 0) != -1 ||
         message_checkpoint_boundary(ids, 0, 33000, token, -1) != -1) return 1;
     checks += 4;
+    using strata::program::root_checkpoint_boundary;
+    constexpr int64_t system = 1, user = 2, assistant = 3;
+    auto prompt = [&](std::vector<std::pair<int64_t, int>> turns) {   // (role, the turn's tokens)
+        std::vector<int64_t> p;
+        for (const auto& [role, n] : turns) {
+            p.push_back(token);
+            p.push_back(role);
+            p.insert(p.end(), (size_t) n - 2, 9);
+        }
+        return p;
+    };
+    auto root = [&](const std::vector<int64_t>& p) {
+        return root_checkpoint_boundary(p, (int64_t) p.size() - 3, token, 2048);
+    };
+    if (root(prompt({{system, 5000}, {user, 9}, {assistant, 3}})) != 5000 ||
+        root(prompt({{system, 13}, {system, 5000}, {user, 9}, {assistant, 3}})) != 5013 ||     // Qwen4, no tools
+        root(prompt({{system, 4000}, {system, 5000}, {user, 9}, {assistant, 3}})) != 9000 ||   // Qwen4, with tools
+        root(prompt({{system, 13}, {system, 100}, {user, 9000}, {assistant, 3}})) != -1 ||
+        root(prompt({{user, 3000}, {assistant, 9}, {user, 9}, {assistant, 3}})) != 3000 ||
+        root(prompt({{user, 3000}, {assistant, 3}})) != -1 || root({}) != -1) {
+        std::printf("root_checkpoint_boundary: wrong\n");
+        return 1;
+    }
+    checks += 7;
     std::printf("message_boundary_test OK (%d checks)\n", checks);
 }
