@@ -772,7 +772,8 @@ class HybridCacheSlots:
     A slot a client pinned (strata_cache_slot, recorded) is joined only by an exact continuation of its prompt and
     evicted only when every slot is pinned.
 
-    PREFIX (512, the family rule's head) only keeps a few template tokens from counting as a shared head.  The
+    PREFIX (512, the family rule's head) only keeps a few template tokens from counting as a shared head; a prompt that
+    starts with the slot's whole last prompt continues it at any length (#362).  The
     constants are ratios, not sizes, so they hold for other heads and other Claude Code versions; their sensitivity
     (x0.5 / x2) is in the #321 round 4 report.  Known cost: a new conversation after a compaction, or a new session,
     takes a free slot while one exists and reads its head again there (the family rule overwrote the old one, which
@@ -794,8 +795,8 @@ class HybridCacheSlots:
     def _place(self, ids):
         """-> (slot, H with its last prompt, how, len of its last prompt); the table is not changed."""
         sh = [_shared_len(e["ids"], ids) if e else 0 for e in self.table]
-        join = [s for s, e in enumerate(self.table) if e and sh[s] >= self.PREFIX and sh[s] >= self.JOIN * len(e["ids"])
-                and (not e["pinned"] or sh[s] >= len(e["ids"]))]
+        join = [s for s, e in enumerate(self.table) if e and (sh[s] >= len(e["ids"]) or (       # #362: at any length
+                not e["pinned"] and sh[s] >= self.PREFIX and sh[s] >= self.JOIN * len(e["ids"])))]
         if join:
             slot = max(join, key=lambda s: (sh[s], -s))
             how = "continues" if sh[slot] >= len(self.table[slot]["ids"]) else "joins"
