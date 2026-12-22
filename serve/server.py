@@ -4437,10 +4437,16 @@ class Service:
             if k != len(encoded):
                 raise ValueError("the prompt and its images do not match")
             ids = out
+        plain = ids
         ids = self.reply_tokens.respell(ids)             # #360: the last replies as the model wrote them
         if count_only:                       # count only (POST /v1/messages/count_tokens): no room check
             return ids, kwargs.get("enable_thinking", True) is not False, None
-        max_new = self._fit(ids, 0 if max_new is None else max_new)
+        try:
+            fit = self._fit(ids, 0 if max_new is None else max_new)
+        except ValueError:                               # the model's split can be the longer one
+            ids = plain
+            fit = self._fit(ids, 0 if max_new is None else max_new)
+        max_new = fit
         if images:
             # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
             # request: one refused after it (the engine starting, no room) left it in the vision directory for good,

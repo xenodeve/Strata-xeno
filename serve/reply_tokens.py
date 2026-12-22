@@ -10,13 +10,15 @@ from __future__ import annotations
 import threading
 from array import array
 
-KEEP = 8                 # conversations kept: twice the engine's cache slots
+KEEP = 512               # conversations kept: many, as every short one-off request takes one too
+TOKENS = 4_000_000       # and at most this many ids in all (16 MB); the oldest leave first
 STEP = 4096              # ids compared at once where both are the same (array slices compare in C)
 
 
 class ReplyTokens:
-    def __init__(self, tok):
+    def __init__(self, tok, tokens: int = TOKENS):
         self.bytes = getattr(tok, "token_bytes", None)              # None (the tests' byte tokenizer): nothing to do
+        self.tokens = tokens
         # A control token matches only itself, never a text that reads like it
         self.atomic = frozenset((getattr(tok, "special_tokens", None) or {}).values())
         self.kept: list[array] = []                                 # the latest last
@@ -28,7 +30,11 @@ class ReplyTokens:
             return
         new = array("i", ids) + array("i", reply)
         with self.lock:
-            self.kept = [k for k in self.kept if new[:len(k)] != k][-(KEEP - 1):] + [new]
+            kept = [k for k in self.kept if new[:len(k)] != k][-(KEEP - 1):] + [new]
+            total = sum(map(len, kept))
+            while total > self.tokens and len(kept) > 1:
+                total -= len(kept.pop(0))
+            self.kept = kept
 
     def respell(self, ids: list[int]) -> list[int]:
         with self.lock:
@@ -56,10 +62,14 @@ class ReplyTokens:
                 side, at = (old, x) if ours else (new, y)
                 if at >= len(side) or side[at] in self.atomic:
                     return i, j
+                try:
+                    piece = self.bytes(side[at])
+                except (LookupError, ValueError):                   # an id outside the vocabulary
+                    return i, j
                 if ours:
-                    a, x = a + self.bytes(side[at]), x + 1
+                    a, x = a + piece, x + 1
                 else:
-                    b, y = b + self.bytes(side[at]), y + 1
+                    b, y = b + piece, y + 1
                 k = min(len(a), len(b))
                 if a[:k] != b[:k]:
                     return i, j

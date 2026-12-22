@@ -81,6 +81,24 @@ class Respell(unittest.TestCase):
         self.assertEqual(r.respell([901, 2, 301, 900, 3]), [901, 2, 99, 100, 900, 3])
         self.assertEqual(r.respell([7, 300]), [7, 300])
 
+    def test_short_requests_do_not_push_a_waiting_conversation_out(self):
+        r = ReplyTokens(Tok())
+        r.remember([901, 1], [97, 98, 900])
+        for k in range(100):
+            r.remember([901, 2, k], [5, 900])
+        self.assertEqual(r.respell([901, 1, 300, 900, 3]), [901, 1, 97, 98, 900, 3])
+
+    def test_the_memory_is_bounded(self):
+        r = ReplyTokens(Tok(), tokens=1000)
+        for k in range(20):
+            r.remember([901, k] + [7] * 98, [900])
+        self.assertLessEqual(sum(map(len, r.kept)), 1000)
+        r.remember([1] * 2000, [900])                    # longer than the whole budget: the latest is still kept
+        self.assertEqual(len(r.kept), 1)
+
+    def test_an_id_outside_the_vocabulary_only_ends_the_match(self):
+        self.check([901], [97, 98, 99999], [901, 300, 5], [901, 97, 98, 5])
+
 
 class OverHttp(unittest.TestCase):
     def test_the_next_turn_starts_with_the_ids_of_the_last_reply(self):
@@ -112,6 +130,14 @@ class OverHttp(unittest.TestCase):
             httpd.server_close()
         self.assertIn(PAIR, seen[1])
         self.assertEqual(tok.decode(seen[1]).count("ab!"), 1)
+
+    def test_a_prompt_that_only_fits_in_plain_ids_keeps_them(self):
+        tok = PairTokenizer()
+        svc = Service(MockEngine(tok, "", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        chat = [{"role": "user", "content": "hi"}]
+        ids = svc.prepare(chat, None, {}, 10, 1)[0]
+        svc.reply_tokens.respell = lambda x: x + [32] * CTX
+        self.assertEqual(svc.prepare(chat, None, {}, 10, 1)[0], ids)
 
     def test_a_marked_prefix_with_a_reply_in_it_keeps_its_length(self):
         tok = PairTokenizer()
