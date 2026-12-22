@@ -14897,7 +14897,8 @@ int main(int argc, char** argv) {
                     size_t at = 0;
                     int64_t shared = o.prompt_cache_root - 1;
                     const bool cvec_now = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
-                    for (int k = 0; k < 4; ++k) {
+                    for (int t = 0; t < 4; ++t) {
+                        const int k = (active_slot + t) % 4;   // the outgoing slot first: it needs no load
                         // the outgoing slot's checkpoints are still being written: waited for only when one is of use
                         if (k == req_slot || (k == active_slot && !out_shares)) continue;
                         if (!slots[k].written() || !slots[k].file || slots[k].cvec != cvec_now) continue;
