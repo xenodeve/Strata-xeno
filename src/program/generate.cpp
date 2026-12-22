@@ -14764,11 +14764,10 @@ int main(int argc, char** argv) {
 #if defined(_WIN32)
                     wchar_t temp_dir[MAX_PATH], temp_file[MAX_PATH];
                     const DWORD count = GetTempPathW(MAX_PATH, temp_dir);
-                    if (!count || count >= MAX_PATH || !GetTempFileNameW(temp_dir,L"stc",0,temp_file)) {
-                        std::printf("ERR creating cache snapshot file failed\n"); return serve_fatal();
+                    if (count && count < MAX_PATH && GetTempFileNameW(temp_dir,L"stc",0,temp_file)) {
+                        saved.file.reset(_wfopen(temp_file,L"w+bD"));
+                        if (!saved.file) DeleteFileW(temp_file);
                     }
-                    saved.file.reset(_wfopen(temp_file,L"w+bD"));
-                    if (!saved.file) DeleteFileW(temp_file);
 #else
                     saved.file.reset(std::tmpfile());
 #endif
@@ -14785,37 +14784,42 @@ int main(int argc, char** argv) {
                         saved_ok = slot_positional(saved,ss,g,mtp,false);
                     }
                     if (!saved_ok) {
-                        std::printf("ERR saving conversation cache slot failed\n"); return serve_fatal();
+                        // a cache only: the engine goes on without it, as when the checkpoints' write fails below
+                        std::fprintf(stderr,"strata cache: slot %d: saving %lld tokens to a temporary file failed (is the "
+                                            "temp folder's drive full?); the conversation will be read again\n",
+                                     active_slot,(long long) saved.cells);
+                        saved.drop();
+                    } else {
+                        saved.checks = std::move(checks);
+                        saved.heads.clear();   // #321: the resume points' tokens stay in RAM (the payloads go to the file)
+                        saved.heads.emplace_back(saved.running.ids, saved.running.imgs);
+                        for (const ConvCheckpoint& c : saved.checks) saved.heads.emplace_back(c.ids, c.imgs);
+                        strata::timeline::complete("slot save", t_save, Clock::now(), active_slot, tl_out);
+                        // #145: the checkpoints - host vectors already, nothing the next request overwrites - go to the
+                        // file on a thread: their write was 127-497 ms of every switch (swap-t40k-run.txt).  Their RAM is
+                        // held until it ends, beside the incoming slot's.  STRATA_SLOT_SYNC=1: on this thread (the A/B).
+                        auto write = [&saved, slot = active_slot] {
+                            const auto t0 = Clock::now();
+                            if (!slot_checkpoints(saved,false)) {
+                                std::fprintf(stderr,"strata cache: slot %d: saving its checkpoints to disk failed; the "
+                                                    "conversation will be read again\n",slot);
+                                saved.drop();
+                                return false;
+                            }
+                            std::fprintf(stderr,"strata cache: slot %d offloaded %.1f MiB of checkpoint state in %.0f ms\n",
+                                slot,saved.state_bytes/(1024.0*1024.0),
+                                std::chrono::duration<double,std::milli>(Clock::now()-t0).count());
+                            if (strata::timeline::enabled()) {   // #321: beside the next prompt read (b: MiB)
+                                strata::timeline::name_thread("slot offload");
+                                strata::timeline::complete("slot offload", t0, Clock::now(), slot,
+                                                           (int64_t) (saved.state_bytes >> 20));
+                            }
+                            return true;
+                        };
+                        static const bool sync_write = std::getenv("STRATA_SLOT_SYNC") != nullptr;
+                        if (sync_write) (void) write();
+                        else saved.park = std::async(std::launch::async, write);
                     }
-                    saved.checks = std::move(checks);
-                    saved.heads.clear();   // #321: the resume points' tokens stay in RAM (the payloads go to the file)
-                    saved.heads.emplace_back(saved.running.ids, saved.running.imgs);
-                    for (const ConvCheckpoint& c : saved.checks) saved.heads.emplace_back(c.ids, c.imgs);
-                    strata::timeline::complete("slot save", t_save, Clock::now(), active_slot, tl_out);
-                    // #145: the checkpoints - host vectors already, nothing the next request overwrites - go to the
-                    // file on a thread: their write was 127-497 ms of every switch (swap-t40k-run.txt).  Their RAM is
-                    // held until it ends, beside the incoming slot's.  STRATA_SLOT_SYNC=1: on this thread (the A/B).
-                    auto write = [&saved, slot = active_slot] {
-                        const auto t0 = Clock::now();
-                        if (!slot_checkpoints(saved,false)) {
-                            std::fprintf(stderr,"strata cache: slot %d: saving its checkpoints to disk failed; the "
-                                                "conversation will be read again\n",slot);
-                            saved.drop();
-                            return false;
-                        }
-                        std::fprintf(stderr,"strata cache: slot %d offloaded %.1f MiB of checkpoint state in %.0f ms\n",
-                            slot,saved.state_bytes/(1024.0*1024.0),
-                            std::chrono::duration<double,std::milli>(Clock::now()-t0).count());
-                        if (strata::timeline::enabled()) {   // #321: beside the next prompt read (b: MiB)
-                            strata::timeline::name_thread("slot offload");
-                            strata::timeline::complete("slot offload", t0, Clock::now(), slot,
-                                                       (int64_t) (saved.state_bytes >> 20));
-                        }
-                        return true;
-                    };
-                    static const bool sync_write = std::getenv("STRATA_SLOT_SYNC") != nullptr;
-                    if (sync_write) (void) write();
-                    else saved.park = std::async(std::launch::async, write);
                 }
                 live_ok = false; live.clear(); live_imgs.clear(); checks.clear();
                 auto& incoming = slots[req_slot];
