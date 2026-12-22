@@ -1050,12 +1050,12 @@ class OutputParser:
 
     @staticmethod
     def _quote_opens(line: str) -> bool:
-        """The quote mark (or run of backticks) that ends `line` opens a quote: nothing, a space or an opening bracket
-        comes before it, and no earlier one on the line is still open.  A code fence's ``` never does."""
+        """The quote mark (or run of backticks) that ends `line` opens a quote: no earlier one on the line is still
+        open and, for " and ', what comes before it can stand before a quote (a space, an opening bracket, an operator, a
+        string prefix such as r).  A code fence's ``` never does."""
         mark = line[-1]
-        run = len(line) - len(line.rstrip(mark)) if mark == "`" else 1
-        before = line[:-run][-1:]
-        if run > 2 or (before and not before.isspace() and before not in "([{=:,"):
+        if line.endswith("```") or (mark != "`" and not re.search(
+                r"(?:^|[\s(\[{=:,+|/>*]|(?<!\w)[rbfuRBFU]{1,2})$", line[:-1])):
             return False
         # an apostrophe inside a word is not a quote mark
         marks = {"`": r"`+", '"': r'"', "'": r"(?<!\w)'|'(?!\w)"}[mark]

@@ -179,7 +179,9 @@ class ThinkEndWithoutALineBreak(unittest.TestCase):
 
     def test_a_quoted_tag_stays_reasoning(self):
         for quote in ("in rcall, `</think>` could arrive", 'it returns "</think>\\n\\n2", no call', "split on '</think>' first",
-                      'text = ("</think>\\n\\nnow")', "`</think>` is the tag"):
+                      'text = ("</think>\\n\\nnow")', "`</think>` is the tag",
+                      "the tags `<think>`/`</think>` here", "**`</think>`** ends it", "|`</think>`|", "ใช้แท็ก`</think>`ปิด",
+                      're.split(r"</think>", s)', 'f"</think>{x}"', '"a"+"</think>"'):
             for width in (1, 7, 100_000):
                 with self.subTest(quote=quote, width=width):
                     evs = self.parse("plan\n" + quote + "\nok</think>answer", width)
