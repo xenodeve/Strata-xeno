@@ -2534,6 +2534,8 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
 }
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
+    const auto& G = prefill_geom();
+    if (G.N != N || G.HC != HC || G.LR != LR) return false;   // #351: both kernels are built for these sizes only
 #if defined(__HIPCC__)
     static const bool gfx11 = [] {
         int dev = 0;
